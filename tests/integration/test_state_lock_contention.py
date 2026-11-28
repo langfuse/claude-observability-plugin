@@ -295,19 +295,22 @@ def test_the_run_holding_the_lock_flushes_for_a_session_end_that_gave_up(
     assert not hook_module.get_session_end_marker_path(key).exists()
 
 
+@pytest.mark.parametrize("resumed_after_s", [0, 3600], ids=["resumed-at-once", "resumed-an-hour-later"])
 def test_a_stale_session_end_request_does_not_finalize_resumed_work(
     hook_module: Any,
     fake_langfuse: Any,
     isolated_hook_state: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    resumed_after_s: int,
 ) -> None:
-    """A request left by an interrupted SessionEnd must not reach a later resumed run.
+    """A request left by an interrupted SessionEnd must not reach a resumed run.
 
     SessionEnd gave up on the lock and the run holding it died before it
-    flushed, so the request stays behind. When the session is resumed later and
-    a new turn waits on a background agent, the next Stop must keep that turn
-    open; it ships once, with the agent's result, after the notification.
+    flushed, so the request stays behind. When the session is resumed, however
+    soon, and a new turn waits on a background agent, the next Stop must keep
+    that turn open; it ships once, with the agent's result, after the
+    notification.
     """
     session_id = "session-resumed"
     transcript = tmp_path / "transcript.jsonl"
@@ -321,9 +324,10 @@ def test_a_stale_session_end_request_does_not_finalize_resumed_work(
             _run_emit(hook_module, fake_langfuse, session_id, transcript)
     assert hook_module.get_session_end_marker_path(key).exists()
 
-    # An hour later the session is resumed and a turn starts a background agent.
-    real_time = time.time
-    monkeypatch.setattr(time, "time", lambda: real_time() + 3600)
+    # The session is resumed and a turn starts a background agent.
+    if resumed_after_s:
+        real_time = time.time
+        monkeypatch.setattr(time, "time", lambda: real_time() + resumed_after_s)
     notification = (
         "<task-notification>\n<task-id>task-1</task-id>\n"
         "<tool-use-id>toolu_agent1</tool-use-id>\n"
