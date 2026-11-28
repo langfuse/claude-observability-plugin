@@ -295,6 +295,81 @@ def test_the_run_holding_the_lock_flushes_for_a_session_end_that_gave_up(
     assert not hook_module.get_session_end_marker_path(key).exists()
 
 
+def test_a_stale_session_end_request_does_not_finalize_resumed_work(
+    hook_module: Any,
+    fake_langfuse: Any,
+    isolated_hook_state: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A request left by an interrupted SessionEnd must not reach a later resumed run.
+
+    SessionEnd gave up on the lock and the run holding it died before it
+    flushed, so the request stays behind. When the session is resumed later and
+    a new turn waits on a background agent, the next Stop must keep that turn
+    open; it ships once, with the agent's result, after the notification.
+    """
+    session_id = "session-resumed"
+    transcript = tmp_path / "transcript.jsonl"
+    transcript.write_text("", encoding="utf-8")
+    key = hook_module.get_session_state_key(session_id, str(transcript))
+    config = hook_module.LangfuseConfig("public", "secret", "https://example.test", "user-1")
+
+    # The earlier run's shutdown: SessionEnd gives up, its holder never flushes.
+    with hook_module.FileLock(hook_module.get_session_lock_path(key)):
+        with pytest.raises(TimeoutError):
+            _run_emit(hook_module, fake_langfuse, session_id, transcript)
+    assert hook_module.get_session_end_marker_path(key).exists()
+
+    # An hour later the session is resumed and a turn starts a background agent.
+    real_time = time.time
+    monkeypatch.setattr(time, "time", lambda: real_time() + 3600)
+    notification = (
+        "<task-notification>\n<task-id>task-1</task-id>\n"
+        "<tool-use-id>toolu_agent1</tool-use-id>\n"
+        "<status>completed</status>\n<result>42 results</result>\n</task-notification>"
+    )
+    rows = [
+        {"type": "user", "uuid": "user-1", "timestamp": "2026-01-01T00:00:00.000Z",
+         "sessionId": session_id, "message": {"role": "user", "content": "Start an agent."}},
+        {"type": "assistant", "uuid": "a-1", "timestamp": "2026-01-01T00:00:01.000Z",
+         "message": {"id": "msg-1", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "tool_use", "id": "toolu_agent1", "name": "Agent",
+                                  "input": {"prompt": "research"}}]}},
+        {"type": "user", "uuid": "tr-1", "timestamp": "2026-01-01T00:00:02.000Z",
+         "toolUseResult": {"status": "async_launched", "isAsync": True},
+         "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_agent1",
+                     "content": [{"type": "text", "text": "Async agent launched successfully."}]}]}},
+        {"type": "assistant", "uuid": "a-2", "timestamp": "2026-01-01T00:00:04.000Z",
+         "message": {"id": "msg-2", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "text", "text": "The agent runs in the background."}]}},
+    ]
+    transcript.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+
+    def roots() -> list[Any]:
+        return [o for o in fake_langfuse.observations if o.name == "Conversational Turn"]
+
+    hook_module.emit_new_turns_from_transcript(fake_langfuse, config, session_id, transcript)
+
+    assert roots() == [], "the stale request finalized a turn whose agent is still running"
+    entry = json.loads((isolated_hook_state / "langfuse_state.json").read_text(encoding="utf-8"))[key]
+    assert entry["open_turn"]["rows"], "the resumed turn is no longer held open"
+
+    with transcript.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({"type": "user", "uuid": "n-1", "timestamp": "2026-01-01T00:00:05.000Z",
+                            "origin": {"kind": "task-notification"},
+                            "message": {"role": "user", "content": notification}}) + "\n")
+        f.write(json.dumps({"type": "assistant", "uuid": "a-3", "timestamp": "2026-01-01T00:00:06.000Z",
+                            "message": {"id": "msg-3", "role": "assistant", "model": "claude-test",
+                                        "content": [{"type": "text", "text": "Done: 42 results."}]}}) + "\n")
+
+    hook_module.emit_new_turns_from_transcript(fake_langfuse, config, session_id, transcript)
+    hook_module.emit_new_turns_from_transcript(fake_langfuse, config, session_id, transcript)
+
+    assert len(roots()) == 1
+    assert roots()[0].output == {"role": "assistant", "content": "Done: 42 results."}
+
+
 def test_a_session_end_that_gets_the_lock_leaves_no_marker(
     hook_module: Any,
     fixture_transcript_path: Any,

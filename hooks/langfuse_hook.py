@@ -458,12 +458,24 @@ def get_session_lock_path(key: str) -> Path:
 # default 1.5 s SessionEnd budget, which also has to cover interpreter start-up,
 # the emit and the flush.
 SESSION_END_LOCK_TIMEOUT_S = 0.5
+# Margin for scheduling delays when deciding whether a SessionEnd request was
+# made while the current run could have been holding that SessionEnd off.
+SESSION_END_REQUEST_SLACK_S = 1.0
 
 
 def get_session_end_marker_path(key: str) -> Path:
-    """Created by SessionEnd before it waits for the session lock, so that a
-    run still holding the lock does the final flush; removed once done."""
+    """Written by SessionEnd (with the time of its request) before it waits for
+    the session lock, so that a run still holding the lock does the final
+    flush; removed once done."""
     return STATE_DIR / f"langfuse_state.{key[:16]}.session_end"
+
+
+def session_end_requested_since(marker: Path, since: float) -> bool:
+    """True when the marker holds a SessionEnd request made at or after since."""
+    try:
+        return float(marker.read_text(encoding="utf-8")) >= since
+    except (OSError, ValueError):
+        return False
 
 
 def _try_lock_file(fh: Any) -> Optional[bool]:
@@ -3482,9 +3494,14 @@ def emit_new_turns_from_transcript(
         # the run holding it performs the final flush before it lets go.
         session_lock.timeout_s = SESSION_END_LOCK_TIMEOUT_S
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        session_end_marker.touch()
+        session_end_marker.write_text(f"{time.time():.6f}", encoding="utf-8")
 
     with session_lock:
+        # Only a request made since shortly before this run took the lock can
+        # be one this run held off. An older one is left over from an earlier
+        # run of the session (a shutdown that was cut short, then a resume) and
+        # must not finalize turns of the resumed run.
+        requests_since = time.time() - SESSION_END_LOCK_TIMEOUT_S - SESSION_END_REQUEST_SLACK_S
         emitted = _emit_new_turns_under_session_lock(
             langfuse,
             config,
@@ -3493,19 +3510,22 @@ def emit_new_turns_from_transcript(
             key,
             flush_deferred_agent_turns=flush_deferred_agent_turns,
         )
-        # Checked last, so a SessionEnd that announced itself while this run
-        # held the lock is either seen here or gets the lock itself.
-        if session_end_marker.exists():
-            if not flush_deferred_agent_turns:
-                debug("SessionEnd is waiting on this run: flushing on its behalf")
-                emitted += _emit_new_turns_under_session_lock(
-                    langfuse,
-                    config,
-                    session_id,
-                    transcript_path,
-                    key,
-                    flush_deferred_agent_turns=True,
-                )
+        # Checked last: a SessionEnd that asks while this run holds the lock is
+        # seen here, or gets the lock itself once it is released, unless this
+        # run stalls between the check and the release for longer than
+        # SessionEnd waits.
+        if flush_deferred_agent_turns:
+            session_end_marker.unlink(missing_ok=True)
+        elif session_end_requested_since(session_end_marker, requests_since):
+            debug("SessionEnd is waiting on this run: flushing on its behalf")
+            emitted += _emit_new_turns_under_session_lock(
+                langfuse,
+                config,
+                session_id,
+                transcript_path,
+                key,
+                flush_deferred_agent_turns=True,
+            )
             session_end_marker.unlink(missing_ok=True)
 
     return emitted
