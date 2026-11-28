@@ -374,6 +374,99 @@ def test_a_stale_session_end_request_does_not_finalize_resumed_work(
     assert roots()[0].output == {"role": "assistant", "content": "Done: 42 results."}
 
 
+def test_the_flush_for_a_session_end_stops_at_rows_written_after_it(
+    hook_module: Any,
+    fake_langfuse: Any,
+    isolated_hook_state: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A run that flushes on SessionEnd's behalf must not finalize later rows.
+
+    A Stop still holds the lock when SessionEnd gives up, and the session is
+    resumed before that Stop gets to the flush: a new turn with a background
+    agent is appended to the same transcript. The flush closes the session
+    that ended; the new turn stays open and ships once, after its agent.
+    """
+    session_id = "session-overlap"
+    transcript = tmp_path / "transcript.jsonl"
+    key = hook_module.get_session_state_key(session_id, str(transcript))
+    config = hook_module.LangfuseConfig("public", "secret", "https://example.test", "user-1")
+    notification = (
+        "<task-notification>\n<task-id>task-1</task-id>\n"
+        "<tool-use-id>toolu_agent1</tool-use-id>\n"
+        "<status>completed</status>\n<result>42 results</result>\n</task-notification>"
+    )
+
+    def write_rows(rows: list[dict[str, Any]]) -> None:
+        with transcript.open("a", encoding="utf-8") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in rows))
+
+    write_rows([
+        {"type": "user", "uuid": "user-0", "timestamp": "2026-01-01T00:00:00.000Z",
+         "sessionId": session_id, "message": {"role": "user", "content": "Hello."}},
+        {"type": "assistant", "uuid": "a-0", "timestamp": "2026-01-01T00:00:01.000Z",
+         "message": {"id": "msg-0", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "text", "text": "Hi."}]}},
+    ])
+    resumed_turn = [
+        {"type": "user", "uuid": "user-1", "timestamp": "2026-01-01T00:01:00.000Z",
+         "sessionId": session_id, "message": {"role": "user", "content": "Start an agent."}},
+        {"type": "assistant", "uuid": "a-1", "timestamp": "2026-01-01T00:01:01.000Z",
+         "message": {"id": "msg-1", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "tool_use", "id": "toolu_agent1", "name": "Agent",
+                                  "input": {"prompt": "research"}}]}},
+        {"type": "user", "uuid": "tr-1", "timestamp": "2026-01-01T00:01:02.000Z",
+         "toolUseResult": {"status": "async_launched", "isAsync": True},
+         "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_agent1",
+                     "content": [{"type": "text", "text": "Async agent launched successfully."}]}]}},
+        {"type": "assistant", "uuid": "a-2", "timestamp": "2026-01-01T00:01:04.000Z",
+         "message": {"id": "msg-2", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "text", "text": "The agent runs in the background."}]}},
+    ]
+    session_end: list[Any] = []
+    original = hook_module.get_new_turns_from_transcript
+
+    def session_ends_then_resumes_mid_stop(*args: Any, **kwargs: Any) -> Any:
+        if session_end:
+            return original(*args, **kwargs)
+        try:
+            session_end.append(_run_emit(hook_module, fake_langfuse, session_id, transcript))
+        except TimeoutError:
+            session_end.append("lock timeout")
+        result = original(*args, **kwargs)
+        write_rows(resumed_turn)  # the resumed session writes while this Stop still runs
+        return result
+
+    monkeypatch.setattr(hook_module, "get_new_turns_from_transcript", session_ends_then_resumes_mid_stop)
+
+    def roots() -> list[Any]:
+        return [o for o in fake_langfuse.observations if o.name == "Conversational Turn"]
+
+    hook_module.emit_new_turns_from_transcript(fake_langfuse, config, session_id, transcript)
+
+    assert session_end == ["lock timeout"]
+    assert [r.output for r in roots()] == [{"role": "assistant", "content": "Hi."}], (
+        "the flush for the ended session finalized a turn written after it"
+    )
+    assert not hook_module.get_session_end_marker_path(key).exists()
+
+    write_rows([
+        {"type": "user", "uuid": "n-1", "timestamp": "2026-01-01T00:01:05.000Z",
+         "origin": {"kind": "task-notification"}, "message": {"role": "user", "content": notification}},
+        {"type": "assistant", "uuid": "a-3", "timestamp": "2026-01-01T00:01:06.000Z",
+         "message": {"id": "msg-3", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "text", "text": "Done: 42 results."}]}},
+    ])
+    hook_module.emit_new_turns_from_transcript(fake_langfuse, config, session_id, transcript)
+    hook_module.emit_new_turns_from_transcript(fake_langfuse, config, session_id, transcript)
+
+    assert [r.output for r in roots()] == [
+        {"role": "assistant", "content": "Hi."},
+        {"role": "assistant", "content": "Done: 42 results."},
+    ]
+
+
 def test_a_session_end_that_gets_the_lock_leaves_no_marker(
     hook_module: Any,
     fixture_transcript_path: Any,
