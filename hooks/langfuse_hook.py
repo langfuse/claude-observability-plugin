@@ -454,6 +454,54 @@ def get_session_lock_path(key: str) -> Path:
     return STATE_DIR / f"langfuse_state.{key[:16]}.lock"
 
 
+# How long SessionEnd waits for the session lock: well inside Claude Code's
+# default 1.5 s SessionEnd budget, which also has to cover interpreter start-up,
+# the emit and the flush.
+SESSION_END_LOCK_TIMEOUT_S = 0.5
+
+
+def get_session_end_marker_path(key: str) -> Path:
+    """Created by SessionEnd before it waits for the session lock, so that a
+    run still holding the lock does the final flush; removed once done."""
+    return STATE_DIR / f"langfuse_state.{key[:16]}.session_end"
+
+
+def _try_lock_file(fh: Any) -> Optional[bool]:
+    """Try once to lock fh exclusively: True when locked, False when another
+    holder has it, None when the platform offers no lock primitive."""
+    try:
+        import fcntl  # Unix
+    except ImportError:
+        pass
+    else:
+        try:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            return True
+        except BlockingIOError:
+            return False
+    try:
+        import msvcrt  # Windows: lock the first byte of the file
+    except ImportError:
+        return None
+    try:
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_NBLCK, 1)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock_file(fh: Any) -> None:
+    try:
+        import fcntl
+    except ImportError:
+        import msvcrt
+        fh.seek(0)
+        msvcrt.locking(fh.fileno(), msvcrt.LK_UNLCK, 1)
+    else:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
+
 class FileLock:
     def __init__(self, path: Path, timeout_s: float = 2.0):
         self.path = path
@@ -464,24 +512,21 @@ class FileLock:
         STATE_DIR.mkdir(parents=True, exist_ok=True)
         self._fh = open(self.path, "a+", encoding="utf-8")
         self.acquired = False
-        try:
-            import fcntl  # Unix only
-        except ImportError:
-            # No fcntl available (e.g. Windows) — proceed without lock.
-            return self
         deadline = time.time() + self.timeout_s
         try:
             while True:
-                try:
-                    fcntl.flock(self._fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                locked = _try_lock_file(self._fh)
+                if locked is None:
+                    # No lock primitive at all — proceed without lock.
+                    return self
+                if locked:
                     self.acquired = True
                     return self
-                except BlockingIOError:
-                    if time.time() > deadline:
-                        raise TimeoutError(
-                            f"could not acquire {self.path} within {self.timeout_s}s"
-                        )
-                    time.sleep(0.05)
+                if time.time() > deadline:
+                    raise TimeoutError(
+                        f"could not acquire {self.path} within {self.timeout_s}s"
+                    )
+                time.sleep(0.05)
         except BaseException:
             # __exit__ is not called when __enter__ raises — close the fh
             # we just opened so it doesn't leak.
@@ -493,8 +538,8 @@ class FileLock:
 
     def __exit__(self, exc_type, exc, tb):
         try:
-            import fcntl
-            fcntl.flock(self._fh.fileno(), fcntl.LOCK_UN)
+            if self.acquired:
+                _unlock_file(self._fh)
         except Exception:
             pass
         try:
@@ -582,11 +627,15 @@ def update_session_state(global_state: Dict[str, Any], key: str, session_state: 
 def sweep_stale_session_locks(state: Dict[str, Any], cutoff: datetime) -> None:
     live = {k[:16] for k in state if isinstance(k, str)}
     try:
-        locks = list(STATE_DIR.glob("langfuse_state.*.lock"))
+        locks = [
+            (lock, suffix)
+            for suffix in (".lock", ".session_end")
+            for lock in STATE_DIR.glob(f"langfuse_state.*{suffix}")
+        ]
     except OSError:
         return
-    for lock in locks:
-        stem = lock.name[len("langfuse_state."):-len(".lock")]
+    for lock, suffix in locks:
+        stem = lock.name[len("langfuse_state."):-len(suffix)]
         if len(stem) != 16 or stem in live:
             continue
         try:
@@ -615,9 +664,16 @@ def save_hook_state(state: Dict[str, Any]) -> None:
                 del state[k]
         sweep_stale_session_locks(state, cutoff)
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        tmp = STATE_FILE.with_suffix(".tmp")
-        tmp.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
-        os.replace(tmp, STATE_FILE)
+        # One tmp file per writer: where no lock primitive exists, a shared
+        # name lets one writer truncate another's file before os.replace.
+        tmp = STATE_FILE.with_name(f"{STATE_FILE.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        try:
+            tmp.write_text(json.dumps(state, indent=2, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, STATE_FILE)
+        except BaseException:
+            with contextlib.suppress(OSError):
+                tmp.unlink()
+            raise
     except Exception as e:
         debug(f"save_hook_state failed: {e}")
 
@@ -3416,66 +3472,93 @@ def emit_new_turns_from_transcript(
     flush_deferred_agent_turns: bool = False,
 ) -> int:
     key = get_session_state_key(session_id, str(transcript_path))
+    session_end_marker = get_session_end_marker_path(key)
 
-    with FileLock(get_session_lock_path(key)):
-        with FileLock(LOCK_FILE):
-            state = load_hook_state()
-        session_state = get_session_state(state, key)
+    session_lock = FileLock(get_session_lock_path(key))
+    if flush_deferred_agent_turns:
+        # SessionEnd runs under a short budget (1.5 s by default), and an async
+        # Stop of this session may still hold the session lock. Announce the
+        # session end first, then wait only briefly: if the lock stays busy,
+        # the run holding it performs the final flush before it lets go.
+        session_lock.timeout_s = SESSION_END_LOCK_TIMEOUT_S
+        STATE_DIR.mkdir(parents=True, exist_ok=True)
+        session_end_marker.touch()
 
-        subagent_transcripts_by_tool_use_id = get_subagent_transcripts_by_tool_use_id(transcript_path)
-        if subagent_transcripts_by_tool_use_id:
-            debug(f"Discovered {len(subagent_transcripts_by_tool_use_id)} subagent transcript(s)")
-
-        workflow_agent_transcripts_by_run_id = WorkflowAgentTranscriptsByRunId(transcript_path)
-
-        turns, session_state = get_new_turns_from_transcript(
+    with session_lock:
+        emitted = _emit_new_turns_under_session_lock(
+            langfuse,
+            config,
+            session_id,
             transcript_path,
-            session_state,
-            subagent_transcripts_by_tool_use_id,
+            key,
             flush_deferred_agent_turns=flush_deferred_agent_turns,
-            session_id=session_id,
+        )
+        # Checked last, so a SessionEnd that announced itself while this run
+        # held the lock is either seen here or gets the lock itself.
+        if session_end_marker.exists():
+            if not flush_deferred_agent_turns:
+                debug("SessionEnd is waiting on this run: flushing on its behalf")
+                emitted += _emit_new_turns_under_session_lock(
+                    langfuse,
+                    config,
+                    session_id,
+                    transcript_path,
+                    key,
+                    flush_deferred_agent_turns=True,
+                )
+            session_end_marker.unlink(missing_ok=True)
+
+    return emitted
+
+
+def _emit_new_turns_under_session_lock(
+    langfuse: Langfuse,
+    config: LangfuseConfig,
+    session_id: str,
+    transcript_path: Path,
+    key: str,
+    *,
+    flush_deferred_agent_turns: bool,
+) -> int:
+    with FileLock(LOCK_FILE):
+        state = load_hook_state()
+    session_state = get_session_state(state, key)
+
+    subagent_transcripts_by_tool_use_id = get_subagent_transcripts_by_tool_use_id(transcript_path)
+    if subagent_transcripts_by_tool_use_id:
+        debug(f"Discovered {len(subagent_transcripts_by_tool_use_id)} subagent transcript(s)")
+
+    workflow_agent_transcripts_by_run_id = WorkflowAgentTranscriptsByRunId(transcript_path)
+
+    turns, session_state = get_new_turns_from_transcript(
+        transcript_path,
+        session_state,
+        subagent_transcripts_by_tool_use_id,
+        flush_deferred_agent_turns=flush_deferred_agent_turns,
+        session_id=session_id,
+    )
+
+    # One full-file pass per firing serves every turn emitted below.
+    session_history = None
+    if turns or session_state.open_turn:
+        session_history = build_session_history(
+            transcript_path,
+            get_task_id_to_tool_use_id(subagent_transcripts_by_tool_use_id),
         )
 
-        # One full-file pass per firing serves every turn emitted below.
-        session_history = None
-        if turns or session_state.open_turn:
-            session_history = build_session_history(
-                transcript_path,
-                get_task_id_to_tool_use_id(subagent_transcripts_by_tool_use_id),
-            )
-
-        emitted = 0
-        if turns:
-            turns_to_emit = get_turns_to_emit(
-                turns,
-                session_state,
-                flush_deferred_agent_turns=flush_deferred_agent_turns,
-            )
-            emitted = emit_and_close_ready_turns(
-                langfuse,
-                session_id,
-                transcript_path,
-                turns_to_emit,
-                session_state,
-                user_id=config.user_id,
-                subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
-                trace_seed=config.trace_seed,
-                parent_context=config.parent_context,
-                workflow_agent_transcripts_by_run_id=workflow_agent_transcripts_by_run_id,
-                session_history=session_history,
-            )
-
-        session_state.turn_count += emitted
-
-        # The still-open trailing turn ships once its async activity is
-        # provably resolved (agent-less turns: at their own Stop); until
-        # then its rows keep being held and nothing is emitted.
-        emit_ready_observations_of_open_turn(
+    emitted = 0
+    if turns:
+        turns_to_emit = get_turns_to_emit(
+            turns,
+            session_state,
+            flush_deferred_agent_turns=flush_deferred_agent_turns,
+        )
+        emitted = emit_and_close_ready_turns(
             langfuse,
             session_id,
             transcript_path,
+            turns_to_emit,
             session_state,
-            get_task_id_to_tool_use_id(subagent_transcripts_by_tool_use_id),
             user_id=config.user_id,
             subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
             trace_seed=config.trace_seed,
@@ -3484,13 +3567,32 @@ def emit_new_turns_from_transcript(
             session_history=session_history,
         )
 
-        # Known limitation (accepted, like the crash-between-emit-and-save
-        # duplicate window): progress is persisted before the SDK flush in
-        # main(); a dropped flush leaves emitted_keys pointing at spans that
-        # never reached the server.
-        with FileLock(LOCK_FILE):
-            state = load_hook_state()
-            save_session_state(state, key, session_state)
+    session_state.turn_count += emitted
+
+    # The still-open trailing turn ships once its async activity is
+    # provably resolved (agent-less turns: at their own Stop); until
+    # then its rows keep being held and nothing is emitted.
+    emit_ready_observations_of_open_turn(
+        langfuse,
+        session_id,
+        transcript_path,
+        session_state,
+        get_task_id_to_tool_use_id(subagent_transcripts_by_tool_use_id),
+        user_id=config.user_id,
+        subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
+        trace_seed=config.trace_seed,
+        parent_context=config.parent_context,
+        workflow_agent_transcripts_by_run_id=workflow_agent_transcripts_by_run_id,
+        session_history=session_history,
+    )
+
+    # Known limitation (accepted, like the crash-between-emit-and-save
+    # duplicate window): progress is persisted before the SDK flush in
+    # main(); a dropped flush leaves emitted_keys pointing at spans that
+    # never reached the server.
+    with FileLock(LOCK_FILE):
+        state = load_hook_state()
+        save_session_state(state, key, session_state)
 
     return emitted
 

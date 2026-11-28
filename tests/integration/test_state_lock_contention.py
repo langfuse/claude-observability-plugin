@@ -3,6 +3,10 @@ from __future__ import annotations
 import io
 import json
 import os
+import sys
+import threading
+import time
+import types
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -220,3 +224,218 @@ def test_main_logs_a_lock_timeout_without_debug(
     log = log_file.read_text(encoding="utf-8") if log_file.exists() else ""
     assert "[INFO]" in log, "the skip left no log line: the cause stays invisible"
     assert "lock timeout" in log
+
+
+# ----------------- SessionEnd next to an async Stop -----------------
+
+
+def test_session_end_gives_up_on_a_busy_session_lock_within_its_budget(
+    hook_module: Any,
+    fixture_transcript_path: Any,
+    fake_langfuse: Any,
+    isolated_hook_state: Path,
+) -> None:
+    """SessionEnd must not wait out the Stop lock timeout.
+
+    Claude Code gives SessionEnd hooks 1.5 s by default. A wait of 2 s for a
+    session lock that an async Stop still holds outlasts that budget, so the
+    hook is cancelled before it can log anything.
+    """
+    transcript = fixture_transcript_path("simple_turn")
+    key = hook_module.get_session_state_key("session-simple", str(transcript))
+
+    with hook_module.FileLock(hook_module.get_session_lock_path(key)):
+        start = time.monotonic()
+        with pytest.raises(TimeoutError):
+            _run_emit(hook_module, fake_langfuse, "session-simple", transcript)
+        waited = time.monotonic() - start
+
+    assert waited < 1.0, f"SessionEnd waited {waited:.2f}s for the session lock"
+    assert hook_module.get_session_end_marker_path(key).exists(), "the running Stop is never told"
+
+
+def test_the_run_holding_the_lock_flushes_for_a_session_end_that_gave_up(
+    hook_module: Any,
+    fixture_transcript_path: Any,
+    fake_langfuse: Any,
+    isolated_hook_state: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A SessionEnd that loses the lock to an async Stop must not lose the flush.
+
+    Deferred agent turns and the trailing open turn are flushed only at
+    SessionEnd. If that SessionEnd gives up because Stop holds the lock, the
+    Stop has to flush them before it releases the lock.
+    """
+    transcript = fixture_transcript_path("async_agent_deferred")
+    session_id = "session-agent-deferred"
+    key = hook_module.get_session_state_key(session_id, str(transcript))
+    config = hook_module.LangfuseConfig("public", "secret", "https://example.test", "user-1")
+    session_end: list[Any] = []
+    original = hook_module.get_new_turns_from_transcript
+
+    def session_end_arrives_mid_stop(*args: Any, **kwargs: Any) -> Any:
+        if not session_end:
+            try:
+                session_end.append(_run_emit(hook_module, fake_langfuse, session_id, transcript))
+            except TimeoutError:
+                session_end.append("lock timeout")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(hook_module, "get_new_turns_from_transcript", session_end_arrives_mid_stop)
+
+    emitted = hook_module.emit_new_turns_from_transcript(fake_langfuse, config, session_id, transcript)
+
+    assert session_end == ["lock timeout"]
+    assert emitted == 1, "the deferred turn was dropped with the SessionEnd that gave up"
+    entry = json.loads((isolated_hook_state / "langfuse_state.json").read_text(encoding="utf-8"))[key]
+    assert entry["turn_count"] == 1
+    assert entry["pending_agent_turns"] == []
+    assert entry["open_turn"] == {}
+    assert not hook_module.get_session_end_marker_path(key).exists()
+
+
+def test_a_session_end_that_gets_the_lock_leaves_no_marker(
+    hook_module: Any,
+    fixture_transcript_path: Any,
+    fake_langfuse: Any,
+    isolated_hook_state: Path,
+) -> None:
+    """A later run of a resumed session must not flush on behalf of a SessionEnd that already did."""
+    transcript = fixture_transcript_path("simple_turn")
+    key = hook_module.get_session_state_key("session-simple", str(transcript))
+
+    assert _run_emit(hook_module, fake_langfuse, "session-simple", transcript) == 1
+
+    assert not hook_module.get_session_end_marker_path(key).exists()
+
+
+def test_a_stale_session_end_marker_is_swept(hook_module: Any, isolated_hook_state: Path) -> None:
+    """A marker whose runs both died has no entry left to remove it."""
+    orphan = hook_module.get_session_end_marker_path("d" * 64)
+    orphan.parent.mkdir(parents=True, exist_ok=True)
+    orphan.touch()
+    _age(orphan, 365)
+
+    hook_module.save_hook_state({})
+
+    assert not orphan.exists(), "orphaned session-end markers accumulate forever"
+
+
+# ----------------- Platforms without fcntl (Windows) -----------------
+
+
+@pytest.fixture
+def windows_locking(monkeypatch: pytest.MonkeyPatch) -> Any:
+    """Simulate a platform with msvcrt and without fcntl.
+
+    The fake msvcrt.locking takes a real flock on the descriptor, so two open
+    handles of one file exclude each other as they do under Windows byte-range
+    locks, and it records the mode, file position and length of every call.
+    This checks the hook's use of the API, not Windows itself.
+    """
+    real_fcntl = pytest.importorskip("fcntl")
+    msvcrt = types.ModuleType("msvcrt")
+    msvcrt.LK_UNLCK = 0
+    msvcrt.LK_NBLCK = 2
+    msvcrt.calls = []
+
+    def locking(fd: int, mode: int, nbytes: int) -> None:
+        msvcrt.calls.append((mode, os.lseek(fd, 0, os.SEEK_CUR), nbytes))
+        if mode == msvcrt.LK_UNLCK:
+            real_fcntl.flock(fd, real_fcntl.LOCK_UN)
+            return
+        try:
+            real_fcntl.flock(fd, real_fcntl.LOCK_EX | real_fcntl.LOCK_NB)
+        except BlockingIOError:
+            # msvcrt.locking reports a region locked elsewhere as an OSError.
+            raise PermissionError(13, "Permission denied") from None
+
+    msvcrt.locking = locking
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    monkeypatch.setitem(sys.modules, "msvcrt", msvcrt)
+    return msvcrt
+
+
+def test_file_lock_excludes_a_second_holder_without_fcntl(
+    hook_module: Any, isolated_hook_state: Path, windows_locking: Any
+) -> None:
+    """Without fcntl the lock used to be a no-op, so overlapping runs read one offset."""
+    with hook_module.FileLock(hook_module.LOCK_FILE):
+        with pytest.raises(TimeoutError):
+            with hook_module.FileLock(hook_module.LOCK_FILE, timeout_s=0.05):
+                pass
+
+    with hook_module.FileLock(hook_module.LOCK_FILE, timeout_s=0.05):
+        pass  # released on exit
+
+    calls = windows_locking.calls
+    assert calls, "msvcrt.locking was never called"
+    assert {(position, nbytes) for _mode, position, nbytes in calls} == {(0, 1)}
+    unlocks = [call for call in calls if call[0] == windows_locking.LK_UNLCK]
+    assert len(unlocks) == 2, "every acquired lock, and only those, is released"
+
+
+def test_concurrent_writers_without_fcntl_keep_every_entry(
+    hook_module: Any, isolated_hook_state: Path, windows_locking: Any
+) -> None:
+    """Overlapping runs on Windows must not overwrite each other's state entries."""
+    writers = 6
+    barrier = threading.Barrier(writers)
+    errors: list[BaseException] = []
+
+    def write_entry(i: int) -> None:
+        try:
+            barrier.wait()
+            with hook_module.FileLock(hook_module.LOCK_FILE):
+                state = hook_module.load_hook_state()
+                time.sleep(0.02)  # widen the read-modify-write window
+                state[f"session-{i}"] = {"offset": i, "updated": _now_iso()}
+                hook_module.save_hook_state(state)
+        except BaseException as e:  # surfaced below, threads swallow exceptions
+            errors.append(e)
+
+    threads = [threading.Thread(target=write_entry, args=(i,)) for i in range(writers)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+
+    assert not errors
+    state = json.loads((isolated_hook_state / "langfuse_state.json").read_text(encoding="utf-8"))
+    assert sorted(state) == [f"session-{i}" for i in range(writers)], "a concurrent writer's entry was lost"
+
+
+def test_writers_without_any_lock_never_share_a_tmp_file(
+    hook_module: Any, isolated_hook_state: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """With no lock primitive at all, one writer must not replace another's tmp file.
+
+    A shared tmp name lets the second writer truncate and move the first
+    writer's file, so the first save is silently lost or a mixed file lands.
+    """
+    monkeypatch.setitem(sys.modules, "fcntl", None)
+    monkeypatch.setitem(sys.modules, "msvcrt", None)
+    sources: list[str] = []
+    real_replace = os.replace
+
+    def replace(src: Any, dst: Any) -> None:
+        sources.append(str(src))
+        if len(sources) == 1:
+            # A second writer saves completely while the first is about to replace.
+            inner = threading.Thread(
+                target=hook_module.save_hook_state,
+                args=({"inner": {"offset": 2, "updated": _now_iso()}},),
+            )
+            inner.start()
+            inner.join(10)
+        real_replace(src, dst)
+
+    monkeypatch.setattr(os, "replace", replace)
+
+    hook_module.save_hook_state({"outer": {"offset": 1, "updated": _now_iso()}})
+
+    assert len(sources) == 2 and sources[0] != sources[1], "both writers used one tmp file"
+    state = json.loads((isolated_hook_state / "langfuse_state.json").read_text(encoding="utf-8"))
+    assert "outer" in state, "the first writer's save was lost"
+    assert not list(isolated_hook_state.glob("*.tmp")), "a tmp file was left behind"
