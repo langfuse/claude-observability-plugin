@@ -24,7 +24,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple
 
 
 # ----------------- Configuration -----------------
@@ -925,10 +925,13 @@ def is_tool_result(row: Dict[str, Any]) -> bool:
 
 # ----------------- Incremental transcript reading -----------------
 def read_new_jsonl(
-    transcript_path: Path, session_state: SessionState, end: Optional[int] = None
+    transcript_path: Path,
+    session_state: SessionState,
+    end: Optional[Callable[[], Optional[int]]] = None,
 ) -> Tuple[List[Dict[str, Any]], SessionState]:
     """
-    Reads only new bytes since session_state.offset, up to byte end when given.
+    Reads only new bytes since session_state.offset, up to the byte end()
+    returns when given (asked right before the read; None means to EOF).
     Keeps session_state.buffer for partial last line.
     Returns parsed JSON lines and updated state.
     """
@@ -955,7 +958,8 @@ def read_new_jsonl(
             session_state.turn_progress = {}
         with open(transcript_path, "rb") as f:
             f.seek(session_state.offset)
-            chunk = f.read() if end is None else f.read(max(0, end - session_state.offset))
+            limit = end() if end is not None else None
+            chunk = f.read() if limit is None else f.read(max(0, limit - session_state.offset))
             new_offset = f.tell()
     except Exception as e:
         debug(f"read_new_jsonl failed: {e}")
@@ -1631,7 +1635,7 @@ def get_new_turns_from_transcript(
     *,
     flush_deferred_agent_turns: bool = False,
     session_id: Optional[str] = None,
-    transcript_end: Optional[int] = None,
+    transcript_end: Optional[Callable[[], Optional[int]]] = None,
 ) -> Tuple[List[Turn], SessionState]:
     rows, session_state = read_new_jsonl(transcript_path, session_state, transcript_end)
     task_id_to_tool_use_id = get_task_id_to_tool_use_id(subagent_transcripts_by_tool_use_id)
@@ -3505,35 +3509,46 @@ def emit_new_turns_from_transcript(
             f"{time.time():.6f} {transcript_path.stat().st_size}", encoding="utf-8"
         )
 
+    def requested_end() -> Optional[int]:
+        """The transcript size SessionEnd saw, if it asked after this run started.
+
+        Rows past it belong to a resumed session, not to the one that ended, so
+        no pass of this run reads them once the request is there."""
+        request = read_session_end_request(session_end_marker)
+        if request is not None and request[0] > started_at:
+            return request[1]
+        return None
+
     with session_lock:
-        emitted = _emit_new_turns_under_session_lock(
-            langfuse,
-            config,
-            session_id,
-            transcript_path,
-            key,
-            flush_deferred_agent_turns=flush_deferred_agent_turns,
-        )
-        # Checked last: a SessionEnd that asks while this run holds the lock is
-        # seen here, or gets the lock itself once it is released, unless this
-        # run stalls between the check and the release for longer than
-        # SessionEnd waits.
-        request = None if flush_deferred_agent_turns else read_session_end_request(session_end_marker)
-        if flush_deferred_agent_turns:
-            session_end_marker.unlink(missing_ok=True)
-        elif request is not None and request[0] > started_at:
-            debug("SessionEnd is waiting on this run: flushing on its behalf")
-            # Only up to the transcript SessionEnd saw: rows written after it
-            # belong to a resumed session and are not part of this end.
-            emitted += _emit_new_turns_under_session_lock(
+        emitted = 0
+        try:
+            emitted = _emit_new_turns_under_session_lock(
                 langfuse,
                 config,
                 session_id,
                 transcript_path,
                 key,
-                flush_deferred_agent_turns=True,
-                transcript_end=request[1],
+                flush_deferred_agent_turns=flush_deferred_agent_turns,
+                transcript_end=None if flush_deferred_agent_turns else requested_end,
             )
+        finally:
+            # Checked last, and also when the pass above failed: a SessionEnd
+            # that asks while this run holds the lock is seen here, or gets the
+            # lock itself once it is released, unless this run stalls between
+            # the check and the release for longer than SessionEnd waits.
+            if not flush_deferred_agent_turns and requested_end() is not None:
+                debug("SessionEnd is waiting on this run: flushing on its behalf")
+                emitted += _emit_new_turns_under_session_lock(
+                    langfuse,
+                    config,
+                    session_id,
+                    transcript_path,
+                    key,
+                    flush_deferred_agent_turns=True,
+                    transcript_end=requested_end,
+                )
+                session_end_marker.unlink(missing_ok=True)
+        if flush_deferred_agent_turns:
             session_end_marker.unlink(missing_ok=True)
 
     return emitted
@@ -3547,7 +3562,7 @@ def _emit_new_turns_under_session_lock(
     key: str,
     *,
     flush_deferred_agent_turns: bool,
-    transcript_end: Optional[int] = None,
+    transcript_end: Optional[Callable[[], Optional[int]]] = None,
 ) -> int:
     with FileLock(LOCK_FILE):
         state = load_hook_state()

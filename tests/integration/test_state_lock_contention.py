@@ -374,19 +374,22 @@ def test_a_stale_session_end_request_does_not_finalize_resumed_work(
     assert roots()[0].output == {"role": "assistant", "content": "Done: 42 results."}
 
 
+@pytest.mark.parametrize("resumed_rows", ["after-first-read", "before-first-read"])
 def test_the_flush_for_a_session_end_stops_at_rows_written_after_it(
     hook_module: Any,
     fake_langfuse: Any,
     isolated_hook_state: Path,
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    resumed_rows: str,
 ) -> None:
     """A run that flushes on SessionEnd's behalf must not finalize later rows.
 
     A Stop still holds the lock when SessionEnd gives up, and the session is
-    resumed before that Stop gets to the flush: a new turn with a background
-    agent is appended to the same transcript. The flush closes the session
-    that ended; the new turn stays open and ships once, after its agent.
+    resumed while that Stop still runs: a new turn with a background agent is
+    appended to the same transcript, either after the Stop has read the
+    transcript or before it gets to read it. The flush closes the session that
+    ended; the new turn stays open and ships once, after its agent.
     """
     session_id = "session-overlap"
     transcript = tmp_path / "transcript.jsonl"
@@ -425,20 +428,39 @@ def test_the_flush_for_a_session_end_stops_at_rows_written_after_it(
                      "content": [{"type": "text", "text": "The agent runs in the background."}]}},
     ]
     session_end: list[Any] = []
-    original = hook_module.get_new_turns_from_transcript
 
-    def session_ends_then_resumes_mid_stop(*args: Any, **kwargs: Any) -> Any:
-        if session_end:
-            return original(*args, **kwargs)
+    def session_ends() -> None:
         try:
             session_end.append(_run_emit(hook_module, fake_langfuse, session_id, transcript))
         except TimeoutError:
             session_end.append("lock timeout")
-        result = original(*args, **kwargs)
-        write_rows(resumed_turn)  # the resumed session writes while this Stop still runs
-        return result
 
-    monkeypatch.setattr(hook_module, "get_new_turns_from_transcript", session_ends_then_resumes_mid_stop)
+    if resumed_rows == "after-first-read":
+        read_transcript = hook_module.get_new_turns_from_transcript
+
+        def session_ends_then_resumes_after_the_read(*args: Any, **kwargs: Any) -> Any:
+            if session_end:
+                return read_transcript(*args, **kwargs)
+            session_ends()
+            result = read_transcript(*args, **kwargs)
+            write_rows(resumed_turn)  # the resumed session writes while this Stop still runs
+            return result
+
+        monkeypatch.setattr(hook_module, "get_new_turns_from_transcript", session_ends_then_resumes_after_the_read)
+    else:
+        # The Stop's pass discovers subagent transcripts before it reads the
+        # main one: SessionEnd and the resumed rows both land in that gap.
+        discover = hook_module.get_subagent_transcripts_by_tool_use_id
+
+        def session_ends_then_resumes_before_the_read(*args: Any, **kwargs: Any) -> Any:
+            if not session_end:
+                session_ends()
+                write_rows(resumed_turn)
+            return discover(*args, **kwargs)
+
+        monkeypatch.setattr(
+            hook_module, "get_subagent_transcripts_by_tool_use_id", session_ends_then_resumes_before_the_read
+        )
 
     def roots() -> list[Any]:
         return [o for o in fake_langfuse.observations if o.name == "Conversational Turn"]
@@ -465,6 +487,58 @@ def test_the_flush_for_a_session_end_stops_at_rows_written_after_it(
         {"role": "assistant", "content": "Hi."},
         {"role": "assistant", "content": "Done: 42 results."},
     ]
+
+
+def test_the_flush_for_a_session_end_runs_when_the_pass_before_it_fails(
+    hook_module: Any,
+    fixture_transcript_path: Any,
+    fake_langfuse: Any,
+    isolated_hook_state: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """An error in the holder's own pass must not drop the flush it owes SessionEnd.
+
+    SessionEnd has already given up on the lock, so nothing else will flush the
+    deferred turn. Here the holder's trailing save hits a global-lock timeout.
+    """
+    transcript = fixture_transcript_path("async_agent_deferred")
+    session_id = "session-agent-deferred"
+    key = hook_module.get_session_state_key(session_id, str(transcript))
+    config = hook_module.LangfuseConfig("public", "secret", "https://example.test", "user-1")
+    session_end: list[Any] = []
+    read_transcript = hook_module.get_new_turns_from_transcript
+    save = hook_module.save_session_state
+    saves: list[str] = []
+
+    def session_end_arrives_mid_stop(*args: Any, **kwargs: Any) -> Any:
+        if not session_end:
+            try:
+                session_end.append(_run_emit(hook_module, fake_langfuse, session_id, transcript))
+            except TimeoutError:
+                session_end.append("lock timeout")
+        return read_transcript(*args, **kwargs)
+
+    def first_save_times_out(*args: Any, **kwargs: Any) -> None:
+        if not saves:
+            saves.append("timed out")
+            raise TimeoutError("could not acquire langfuse_state.lock within 2.0s")
+        saves.append("saved")
+        save(*args, **kwargs)
+
+    monkeypatch.setattr(hook_module, "get_new_turns_from_transcript", session_end_arrives_mid_stop)
+    monkeypatch.setattr(hook_module, "save_session_state", first_save_times_out)
+
+    with pytest.raises(TimeoutError):
+        hook_module.emit_new_turns_from_transcript(fake_langfuse, config, session_id, transcript)
+
+    assert session_end == ["lock timeout"]
+    roots = [o for o in fake_langfuse.observations if o.name == "Conversational Turn"]
+    assert len(roots) == 1, "the deferred turn was dropped with the failed pass"
+    assert saves == ["timed out", "saved"]
+    entry = json.loads((isolated_hook_state / "langfuse_state.json").read_text(encoding="utf-8"))[key]
+    assert entry["pending_agent_turns"] == []
+    assert entry["open_turn"] == {}
+    assert not hook_module.get_session_end_marker_path(key).exists()
 
 
 def test_a_session_end_that_gets_the_lock_leaves_no_marker(
