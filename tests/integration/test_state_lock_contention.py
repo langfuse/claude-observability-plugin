@@ -541,6 +541,447 @@ def test_the_flush_for_a_session_end_runs_when_the_pass_before_it_fails(
     assert not hook_module.get_session_end_marker_path(key).exists()
 
 
+# ----------------- Every ordering of Stop, SessionEnd and a resume -----------------
+
+
+def _open_session_end_requests(hook_module: Any, key: str) -> list[str]:
+    """Names of the request files (published or claimed) still on disk."""
+    paths = [hook_module.get_session_end_marker_path(key)]
+    claim_path = getattr(hook_module, "get_session_end_claim_path", None)
+    if claim_path is not None:
+        paths.append(claim_path(key))
+    return [p.name for p in paths if p.exists()]
+
+
+def _agent_turn(session_id: str, n: int, minute: int) -> list[dict[str, Any]]:
+    """A turn that starts a background agent and ends before the agent reports."""
+    ts = f"2026-01-01T00:{minute:02d}"
+    return [
+        {"type": "user", "uuid": f"user-{n}", "timestamp": f"{ts}:00.000Z",
+         "sessionId": session_id, "message": {"role": "user", "content": f"Start agent {n}."}},
+        {"type": "assistant", "uuid": f"a-{n}", "timestamp": f"{ts}:01.000Z",
+         "message": {"id": f"msg-{n}", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "tool_use", "id": f"toolu_agent{n}", "name": "Agent",
+                                  "input": {"prompt": "research"}}]}},
+        {"type": "user", "uuid": f"tr-{n}", "timestamp": f"{ts}:02.000Z",
+         "toolUseResult": {"status": "async_launched", "isAsync": True},
+         "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": f"toolu_agent{n}",
+                     "content": [{"type": "text", "text": "Async agent launched successfully."}]}]}},
+        {"type": "assistant", "uuid": f"a-{n}b", "timestamp": f"{ts}:04.000Z",
+         "message": {"id": f"msg-{n}b", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "text", "text": f"Agent {n} runs in the background."}]}},
+    ]
+
+
+def _plain_turn(session_id: str, n: int, minute: int) -> list[dict[str, Any]]:
+    ts = f"2026-01-01T00:{minute:02d}"
+    return [
+        {"type": "user", "uuid": f"user-{n}", "timestamp": f"{ts}:00.000Z",
+         "sessionId": session_id, "message": {"role": "user", "content": f"Question {n}."}},
+        {"type": "assistant", "uuid": f"a-{n}", "timestamp": f"{ts}:01.000Z",
+         "message": {"id": f"msg-{n}", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "text", "text": f"Answer {n}."}]}},
+    ]
+
+
+class _Session:
+    """A transcript plus helpers for the protocol-transition tests below."""
+
+    def __init__(self, hook_module: Any, fake_langfuse: Any, state_dir: Path, tmp_path: Path, name: str):
+        self.hook = hook_module
+        self.langfuse = fake_langfuse
+        self.state_dir = state_dir
+        self.id = name
+        self.transcript = tmp_path / f"{name}.jsonl"
+        self.transcript.write_text("", encoding="utf-8")
+        self.key = hook_module.get_session_state_key(name, str(self.transcript))
+        self.config = hook_module.LangfuseConfig("public", "secret", "https://example.test", "user-1")
+
+    def write(self, rows: list[dict[str, Any]]) -> None:
+        with self.transcript.open("a", encoding="utf-8") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in rows))
+
+    def stop(self) -> int:
+        return self.hook.emit_new_turns_from_transcript(self.langfuse, self.config, self.id, self.transcript)
+
+    def session_end(self) -> Any:
+        try:
+            return _run_emit(self.hook, self.langfuse, self.id, self.transcript)
+        except TimeoutError:
+            return "lock timeout"
+
+    def roots(self) -> list[Any]:
+        return [o.output for o in self.langfuse.observations if o.name == "Conversational Turn"]
+
+    def entry(self) -> dict[str, Any]:
+        return json.loads((self.state_dir / "langfuse_state.json").read_text(encoding="utf-8"))[self.key]
+
+    def open_requests(self) -> list[str]:
+        return _open_session_end_requests(self.hook, self.key)
+
+
+def test_a_request_published_while_another_is_served_is_served_too(
+    hook_module: Any,
+    fake_langfuse: Any,
+    isolated_hook_state: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A second SessionEnd during the flush for the first must not be lost.
+
+    The session ends (request A) while a Stop holds the lock; while that Stop
+    flushes for A, the session is resumed, starts a background agent and ends
+    again (request B), and both SessionEnds give up. B's ended turn must be
+    closed too, not deleted along with A.
+    """
+    s = _Session(hook_module, fake_langfuse, isolated_hook_state, tmp_path, "session-two-ends")
+    monkeypatch.setattr(hook_module, "SESSION_END_LOCK_TIMEOUT_S", 0.05)
+    s.write(_plain_turn(s.id, 0, 0))
+    events: list[Any] = []
+    discover = hook_module.get_subagent_transcripts_by_tool_use_id
+    read_transcript = hook_module.get_new_turns_from_transcript
+
+    def first_end_before_the_read(*args: Any, **kwargs: Any) -> Any:
+        if not events:
+            events.append(("A", s.session_end()))
+        return discover(*args, **kwargs)
+
+    def second_end_during_the_flush(*args: Any, **kwargs: Any) -> Any:
+        result = read_transcript(*args, **kwargs)
+        if kwargs.get("flush_deferred_agent_turns") and len(events) == 1:
+            s.write(_agent_turn(s.id, 1, 1))
+            events.append(("B", s.session_end()))
+        return result
+
+    monkeypatch.setattr(hook_module, "get_subagent_transcripts_by_tool_use_id", first_end_before_the_read)
+    monkeypatch.setattr(hook_module, "get_new_turns_from_transcript", second_end_during_the_flush)
+
+    s.stop()
+
+    assert events == [("A", "lock timeout"), ("B", "lock timeout")]
+    roots = s.roots()
+    assert len(roots) == 2, f"the second ended session was not closed: {roots}"
+    assert roots[0] == {"role": "assistant", "content": "Answer 0."}
+    assert s.entry()["pending_agent_turns"] == []
+    assert s.open_requests() == []
+
+
+def test_a_request_that_cannot_be_read_mid_flush_does_not_unbound_the_flush(
+    hook_module: Any,
+    fake_langfuse: Any,
+    isolated_hook_state: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The flush for a request keeps its bound whatever happens to the request file.
+
+    While the Stop flushes for SessionEnd, the resumed session has already
+    written a turn with a background agent, and the request file reads as
+    nothing for the length of the flush's read (as when another SessionEnd is
+    rewriting it). The flush must still stop at the size the request recorded.
+    """
+    s = _Session(hook_module, fake_langfuse, isolated_hook_state, tmp_path, "session-torn")
+    monkeypatch.setattr(hook_module, "SESSION_END_LOCK_TIMEOUT_S", 0.05)
+    s.write(_plain_turn(s.id, 0, 0))
+    events: list[Any] = []
+    discover = hook_module.get_subagent_transcripts_by_tool_use_id
+    read_transcript = hook_module.get_new_turns_from_transcript
+    read_request = hook_module.read_session_end_request
+    unreadable: list[bool] = []
+
+    def end_then_resume_before_the_read(*args: Any, **kwargs: Any) -> Any:
+        if not events:
+            events.append(s.session_end())
+            s.write(_agent_turn(s.id, 1, 1))
+        return discover(*args, **kwargs)
+
+    def request_unreadable_during_the_flush_read(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("flush_deferred_agent_turns") and not unreadable:
+            unreadable.append(True)
+            monkeypatch.setattr(hook_module, "read_session_end_request", lambda _path: None)
+            try:
+                return read_transcript(*args, **kwargs)
+            finally:
+                monkeypatch.setattr(hook_module, "read_session_end_request", read_request)
+        return read_transcript(*args, **kwargs)
+
+    monkeypatch.setattr(hook_module, "get_subagent_transcripts_by_tool_use_id", end_then_resume_before_the_read)
+    monkeypatch.setattr(hook_module, "get_new_turns_from_transcript", request_unreadable_during_the_flush_read)
+
+    s.stop()
+
+    assert events == ["lock timeout"]
+    assert unreadable == [True]
+    assert s.roots() == [{"role": "assistant", "content": "Answer 0."}], (
+        "the flush read past the request's size and closed the resumed turn"
+    )
+    s.stop()
+    assert s.entry()["open_turn"]["rows"], "the resumed turn is no longer held open"
+
+
+def test_a_flush_that_fails_is_retried_by_the_next_run(
+    hook_module: Any,
+    fake_langfuse: Any,
+    isolated_hook_state: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A request whose flush failed stays open and the next run serves it.
+
+    The ended session has a turn waiting on a background agent. SessionEnd
+    gives up; the Stop holding the lock fails at the start of the flush for
+    it. When the session is resumed, the next Stop must close the ended turn
+    before it reads the resumed rows.
+    """
+    s = _Session(hook_module, fake_langfuse, isolated_hook_state, tmp_path, "session-retry")
+    monkeypatch.setattr(hook_module, "SESSION_END_LOCK_TIMEOUT_S", 0.05)
+    s.write(_agent_turn(s.id, 1, 0))
+    s.stop()  # the ended turn now waits on its agent
+    assert s.roots() == []
+    events: list[Any] = []
+    discover = hook_module.get_subagent_transcripts_by_tool_use_id
+
+    def end_then_fail_the_flush(*args: Any, **kwargs: Any) -> Any:
+        events.append("pass")
+        if len(events) == 1:
+            events.append(s.session_end())
+        elif len(events) == 3:
+            raise TimeoutError("could not acquire langfuse_state.lock within 2.0s")
+        return discover(*args, **kwargs)
+
+    monkeypatch.setattr(hook_module, "get_subagent_transcripts_by_tool_use_id", end_then_fail_the_flush)
+    with pytest.raises(TimeoutError):
+        s.stop()
+    monkeypatch.setattr(hook_module, "get_subagent_transcripts_by_tool_use_id", discover)
+
+    assert events == ["pass", "lock timeout", "pass"]
+    assert s.roots() == []
+    assert s.open_requests(), "the failed flush dropped the request"
+
+    # The resumed session starts its own agent (an agentless turn would ship
+    # at its own Stop anyway and could not show what the flush finalized).
+    s.write(_agent_turn(s.id, 2, 5))
+    s.stop()
+
+    assert s.roots() == [{"role": "assistant", "content": "Agent 1 runs in the background."}], (
+        "the ended turn was not closed by the next run, or the resumed turn was closed with it"
+    )
+    entry = s.entry()
+    pending_or_open = json.dumps(entry["pending_agent_turns"]) + json.dumps(entry["open_turn"])
+    assert "toolu_agent2" in pending_or_open, "the resumed agent turn was finalized with the ended session"
+    assert "toolu_agent1" not in pending_or_open, "the ended agent turn is still waiting"
+    assert s.open_requests() == []
+
+
+def test_a_leftover_request_closes_the_ended_agent_turn_before_resumed_rows_are_read(
+    hook_module: Any,
+    fake_langfuse: Any,
+    isolated_hook_state: Path,
+    tmp_path: Path,
+) -> None:
+    """A request no run served is served by the next one, up to its size only.
+
+    The ended session's last turn waits on a background agent; SessionEnd
+    gives up and the run holding the lock dies before it flushes. After the
+    resume, the next Stop closes that turn (its agent will never report) and
+    keeps the resumed turn open.
+    """
+    s = _Session(hook_module, fake_langfuse, isolated_hook_state, tmp_path, "session-leftover")
+    s.write(_agent_turn(s.id, 1, 0))
+    s.stop()
+    assert s.roots() == []
+    with hook_module.FileLock(hook_module.get_session_lock_path(s.key)):
+        assert s.session_end() == "lock timeout"
+    assert s.open_requests()
+
+    s.write(_agent_turn(s.id, 2, 5))  # the resumed session starts its own agent
+    s.stop()
+
+    assert len(s.roots()) == 1, f"expected only the ended turn to close: {s.roots()}"
+    entry = s.entry()
+    assert len(entry["pending_agent_turns"]) <= 1
+    assert s.open_requests() == []
+    pending_or_open = json.dumps(entry["pending_agent_turns"]) + json.dumps(entry["open_turn"])
+    assert "toolu_agent2" in pending_or_open, "the resumed agent turn was finalized with the ended session"
+    assert "toolu_agent1" not in pending_or_open, "the ended agent turn is still waiting"
+
+
+#
+# Actors: H, a Stop of the session that ends, holding the session lock; E, the
+# SessionEnd run; R, the resumed session appending rows past the size E
+# recorded; B, the resumed session's next Stop. Points where E's request and R
+# can land: before E's own read, after it, before H's read, after it, and after
+# H's last check, just before H lets go of the lock. E then either gets the
+# lock (it waits long enough) or gives up. Whatever the order, the ended
+# session is closed exactly once and only up to E's recorded size, the resumed
+# turn stays open until its agent reports, and the request is retired.
+
+_ORDERINGS = {
+    # name: (H holds the lock, where E asks, where R lands, E gets the lock)
+    "e-alone-resumed-before-its-read": (False, "now", "before-read", True),
+    "e-alone-resumed-after-its-read": (False, "now", "after-read", True),
+    "h-before-read-e-gives-up": (True, "before-read", "with-request", False),
+    "h-after-read-e-gives-up": (True, "after-read", "with-request", False),
+    "h-before-read-e-gets-the-lock": (True, "before-read", "with-request", True),
+    "h-after-read-e-gets-the-lock": (True, "after-read", "with-request", True),
+    "after-h-last-check-e-gets-the-lock": (True, "at-release", "with-request", True),
+    "after-h-last-check-e-gives-up": (True, "at-release", "with-request", False),
+}
+
+
+@pytest.mark.parametrize("ordering", list(_ORDERINGS))
+def test_every_ordering_closes_the_ended_session_only_up_to_its_request(
+    hook_module: Any,
+    fake_langfuse: Any,
+    isolated_hook_state: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ordering: str,
+) -> None:
+    h_holds, e_asks, r_lands, e_gets_lock = _ORDERINGS[ordering]
+    session_id = "session-orderings"
+    transcript = tmp_path / "transcript.jsonl"
+    key = hook_module.get_session_state_key(session_id, str(transcript))
+    marker = hook_module.get_session_end_marker_path(key)
+    config = hook_module.LangfuseConfig("public", "secret", "https://example.test", "user-1")
+    monkeypatch.setattr(hook_module, "SESSION_END_LOCK_TIMEOUT_S", 10.0 if e_gets_lock else 0.05)
+
+    def write_rows(rows: list[dict[str, Any]]) -> None:
+        with transcript.open("a", encoding="utf-8") as f:
+            f.write("".join(json.dumps(r) + "\n" for r in rows))
+
+    write_rows([
+        {"type": "user", "uuid": "user-0", "timestamp": "2026-01-01T00:00:00.000Z",
+         "sessionId": session_id, "message": {"role": "user", "content": "Hello."}},
+        {"type": "assistant", "uuid": "a-0", "timestamp": "2026-01-01T00:00:01.000Z",
+         "message": {"id": "msg-0", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "text", "text": "Hi."}]}},
+    ])
+    resumed_turn = [
+        {"type": "user", "uuid": "user-1", "timestamp": "2026-01-01T00:01:00.000Z",
+         "sessionId": session_id, "message": {"role": "user", "content": "Start an agent."}},
+        {"type": "assistant", "uuid": "a-1", "timestamp": "2026-01-01T00:01:01.000Z",
+         "message": {"id": "msg-1", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "tool_use", "id": "toolu_agent1", "name": "Agent",
+                                  "input": {"prompt": "research"}}]}},
+        {"type": "user", "uuid": "tr-1", "timestamp": "2026-01-01T00:01:02.000Z",
+         "toolUseResult": {"status": "async_launched", "isAsync": True},
+         "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_agent1",
+                     "content": [{"type": "text", "text": "Async agent launched successfully."}]}]}},
+        {"type": "assistant", "uuid": "a-2", "timestamp": "2026-01-01T00:01:04.000Z",
+         "message": {"id": "msg-2", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "text", "text": "The agent runs in the background."}]}},
+    ]
+    notification = (
+        "<task-notification>\n<task-id>task-1</task-id>\n"
+        "<tool-use-id>toolu_agent1</tool-use-id>\n"
+        "<status>completed</status>\n<result>42 results</result>\n</task-notification>"
+    )
+
+    holder = threading.current_thread()
+    fired: set[str] = set()
+    e_result: list[Any] = []
+
+    def session_end_run() -> None:
+        try:
+            e_result.append(_run_emit(hook_module, fake_langfuse, session_id, transcript))
+        except TimeoutError:
+            e_result.append("lock timeout")
+        except BaseException as e:  # surfaced by the e_result assertions below
+            e_result.append(e)
+
+    e_thread = threading.Thread(target=session_end_run)
+
+    def e_asks_now() -> None:
+        """Start E; return once its request is published (and, if it gives up, once it has)."""
+        e_thread.start()
+        deadline = time.time() + 5
+        # The request is published in one step, so once it exists it is complete.
+        while hook_module.read_session_end_request(marker) is None and time.time() < deadline:
+            time.sleep(0.005)
+        assert hook_module.read_session_end_request(marker) is not None, "SessionEnd never published its request"
+        if not e_gets_lock:
+            e_thread.join(5)
+            assert e_result == ["lock timeout"]
+        if r_lands == "with-request":
+            write_rows(resumed_turn)
+
+    def at(point: str) -> None:
+        if not h_holds or point in fired or threading.current_thread() is not holder:
+            return
+        fired.add(point)
+        if e_asks == point:
+            e_asks_now()
+
+    def e_alone_at(point: str) -> None:
+        if not h_holds and r_lands == point and point not in fired:
+            fired.add(point)
+            write_rows(resumed_turn)
+
+    discover = hook_module.get_subagent_transcripts_by_tool_use_id
+    read_transcript = hook_module.get_new_turns_from_transcript
+
+    def before_read(*args: Any, **kwargs: Any) -> Any:
+        at("before-read")
+        e_alone_at("before-read")
+        return discover(*args, **kwargs)
+
+    def after_read(*args: Any, **kwargs: Any) -> Any:
+        result = read_transcript(*args, **kwargs)
+        at("after-read")
+        e_alone_at("after-read")
+        return result
+
+    lock_exit = hook_module.FileLock.__exit__
+    session_lock_path = hook_module.get_session_lock_path(key)
+
+    def exit_lock(self: Any, *exc: Any) -> Any:
+        if self.path == session_lock_path:
+            at("at-release")
+        return lock_exit(self, *exc)
+
+    monkeypatch.setattr(hook_module, "get_subagent_transcripts_by_tool_use_id", before_read)
+    monkeypatch.setattr(hook_module, "get_new_turns_from_transcript", after_read)
+    monkeypatch.setattr(hook_module.FileLock, "__exit__", exit_lock)
+
+    def roots() -> list[Any]:
+        return [o.output for o in fake_langfuse.observations if o.name == "Conversational Turn"]
+
+    if h_holds:
+        hook_module.emit_new_turns_from_transcript(fake_langfuse, config, session_id, transcript)
+        e_thread.join(15)
+        assert not e_thread.is_alive()
+        assert e_result == ([1] if e_asks == "at-release" and e_gets_lock else [0] if e_gets_lock else ["lock timeout"])
+    else:
+        session_end_run()
+        assert e_result == [1]
+
+    # The resumed session's next Stop.
+    hook_module.emit_new_turns_from_transcript(fake_langfuse, config, session_id, transcript)
+
+    assert roots() == [{"role": "assistant", "content": "Hi."}], (
+        "the ended session was not closed exactly once, or a resumed turn was finalized with it"
+    )
+    assert _open_session_end_requests(hook_module, key) == [], "the SessionEnd request was never retired"
+    entry = json.loads((isolated_hook_state / "langfuse_state.json").read_text(encoding="utf-8"))[key]
+    assert entry["open_turn"]["rows"], "the resumed turn is no longer held open"
+
+    write_rows([
+        {"type": "user", "uuid": "n-1", "timestamp": "2026-01-01T00:01:05.000Z",
+         "origin": {"kind": "task-notification"}, "message": {"role": "user", "content": notification}},
+        {"type": "assistant", "uuid": "a-3", "timestamp": "2026-01-01T00:01:06.000Z",
+         "message": {"id": "msg-3", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "text", "text": "Done: 42 results."}]}},
+    ])
+    hook_module.emit_new_turns_from_transcript(fake_langfuse, config, session_id, transcript)
+    hook_module.emit_new_turns_from_transcript(fake_langfuse, config, session_id, transcript)
+
+    assert roots() == [
+        {"role": "assistant", "content": "Hi."},
+        {"role": "assistant", "content": "Done: 42 results."},
+    ]
+
+
 def test_a_session_end_that_gets_the_lock_leaves_no_marker(
     hook_module: Any,
     fixture_transcript_path: Any,

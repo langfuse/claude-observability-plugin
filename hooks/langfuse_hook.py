@@ -461,10 +461,17 @@ SESSION_END_LOCK_TIMEOUT_S = 0.5
 
 
 def get_session_end_marker_path(key: str) -> Path:
-    """Written by SessionEnd (the time of its request and the transcript size it
-    saw) before it waits for the session lock, so that a run still holding the
-    lock does the final flush; removed once done."""
+    """Published by SessionEnd (the time of its request and the transcript size
+    it saw) before it waits for the session lock. Whichever run holds the lock
+    first after that claims it, does the final flush up to that size, and
+    removes the claim."""
     return STATE_DIR / f"langfuse_state.{key[:16]}.session_end"
+
+
+def get_session_end_claim_path(key: str) -> Path:
+    """A request a lock holder has taken and is serving. A run that dies
+    mid-flush leaves it here, and the next run serves it."""
+    return STATE_DIR / f"langfuse_state.{key[:16]}.session_end_claim"
 
 
 def read_session_end_request(marker: Path) -> Optional[Tuple[float, int]]:
@@ -474,6 +481,24 @@ def read_session_end_request(marker: Path) -> Optional[Tuple[float, int]]:
         return float(requested_at), int(transcript_size)
     except (OSError, ValueError):
         return None
+
+
+def publish_session_end_request(marker: Path, transcript_size: int) -> None:
+    """Write a SessionEnd request in one step: a reader sees the previous file
+    or the new one, never a partly written one."""
+    tmp = marker.with_name(f"{marker.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+    tmp.write_text(f"{time.time():.6f} {transcript_size}", encoding="utf-8")
+    for attempt in range(5):
+        try:
+            os.replace(tmp, marker)
+            return
+        except PermissionError:
+            # Windows refuses to replace a file another process has open;
+            # readers hold it only for one read.
+            if attempt == 4:
+                tmp.unlink(missing_ok=True)
+                raise
+            time.sleep(0.01)
 
 
 def _try_lock_file(fh: Any) -> Optional[bool]:
@@ -639,7 +664,7 @@ def sweep_stale_session_locks(state: Dict[str, Any], cutoff: datetime) -> None:
     try:
         locks = [
             (lock, suffix)
-            for suffix in (".lock", ".session_end")
+            for suffix in (".lock", ".session_end", ".session_end_claim")
             for lock in STATE_DIR.glob(f"langfuse_state.*{suffix}")
         ]
     except OSError:
@@ -3491,11 +3516,7 @@ def emit_new_turns_from_transcript(
 ) -> int:
     key = get_session_state_key(session_id, str(transcript_path))
     session_end_marker = get_session_end_marker_path(key)
-    # A SessionEnd request concerns only runs already going when it was made.
-    # A request older than this run is left over from an earlier run of the
-    # session (a shutdown that was cut short, then a resume) and must not
-    # finalize turns of this one.
-    started_at = time.time()
+    session_end_claim = get_session_end_claim_path(key)
 
     session_lock = FileLock(get_session_lock_path(key))
     if flush_deferred_agent_turns:
@@ -3505,51 +3526,86 @@ def emit_new_turns_from_transcript(
         # the run holding it performs the final flush before it lets go.
         session_lock.timeout_s = SESSION_END_LOCK_TIMEOUT_S
         STATE_DIR.mkdir(parents=True, exist_ok=True)
-        session_end_marker.write_text(
-            f"{time.time():.6f} {transcript_path.stat().st_size}", encoding="utf-8"
-        )
+        publish_session_end_request(session_end_marker, transcript_path.stat().st_size)
+
+    # A SessionEnd request is served by whichever run holds the session lock
+    # first after it is published (SessionEnd itself, a Stop that was
+    # running, or a later run): that run claims it, flushes the ended session
+    # up to the transcript size it recorded, and only then removes the claim.
+    # While a request is published or claimed, passes stop their reads at its
+    # size; rows past it belong to a resumed session. Only the lock holder
+    # claims or removes a request, and SessionEnd only ever publishes a new
+    # file in one step, so a request published during a flush is neither
+    # deleted nor able to change that flush's bound.
 
     def requested_end() -> Optional[int]:
-        """The transcript size SessionEnd saw, if it asked after this run started.
+        """The smallest size an open SessionEnd request recorded, if any.
 
-        Rows past it belong to a resumed session, not to the one that ended, so
-        no pass of this run reads them once the request is there."""
-        request = read_session_end_request(session_end_marker)
-        if request is not None and request[0] > started_at:
-            return request[1]
-        return None
+        Asked right before each transcript read, so a request that arrives
+        while a pass runs still bounds that pass's read."""
+        sizes = [
+            request[1]
+            for request in (
+                read_session_end_request(session_end_claim),
+                read_session_end_request(session_end_marker),
+            )
+            if request is not None
+        ]
+        return min(sizes) if sizes else None
 
-    with session_lock:
-        emitted = 0
-        try:
-            emitted = _emit_new_turns_under_session_lock(
+    def serve_session_end_requests() -> int:
+        """Serve every open request, oldest first, each up to its own size."""
+        served = 0
+        while True:
+            if not session_end_claim.exists():
+                try:
+                    # Take the published request; one published from now on
+                    # is a new file and waits for the next turn of this loop.
+                    os.replace(session_end_marker, session_end_claim)
+                except FileNotFoundError:
+                    return served
+            request = read_session_end_request(session_end_claim)
+            if request is None:
+                session_end_claim.unlink(missing_ok=True)
+                continue
+            end = request[1]
+            debug(f"Serving the SessionEnd request of this session (up to byte {end})")
+            served += _emit_new_turns_under_session_lock(
                 langfuse,
                 config,
                 session_id,
                 transcript_path,
                 key,
-                flush_deferred_agent_turns=flush_deferred_agent_turns,
-                transcript_end=None if flush_deferred_agent_turns else requested_end,
+                flush_deferred_agent_turns=True,
+                transcript_end=lambda: end,
+            )
+            # Removed only after the flush: if it failed, the next run retries.
+            session_end_claim.unlink(missing_ok=True)
+
+    with session_lock:
+        # A request left open by an earlier run (its holder stalled or died,
+        # or SessionEnd was cut short) is served before this run reads
+        # anything past it. For SessionEnd this is its own request, unless
+        # the run that held the lock already served it.
+        emitted = serve_session_end_requests()
+        if flush_deferred_agent_turns:
+            return emitted
+        try:
+            emitted += _emit_new_turns_under_session_lock(
+                langfuse,
+                config,
+                session_id,
+                transcript_path,
+                key,
+                flush_deferred_agent_turns=False,
+                transcript_end=requested_end,
             )
         finally:
-            # Checked last, and also when the pass above failed: a SessionEnd
-            # that asks while this run holds the lock is seen here, or gets the
-            # lock itself once it is released, unless this run stalls between
-            # the check and the release for longer than SessionEnd waits.
-            if not flush_deferred_agent_turns and requested_end() is not None:
-                debug("SessionEnd is waiting on this run: flushing on its behalf")
-                emitted += _emit_new_turns_under_session_lock(
-                    langfuse,
-                    config,
-                    session_id,
-                    transcript_path,
-                    key,
-                    flush_deferred_agent_turns=True,
-                    transcript_end=requested_end,
-                )
-                session_end_marker.unlink(missing_ok=True)
-        if flush_deferred_agent_turns:
-            session_end_marker.unlink(missing_ok=True)
+            # Also when the pass above failed: a SessionEnd that asked while
+            # this run held the lock is served here. One that asks after this
+            # check is served by SessionEnd itself once the lock is free, or,
+            # if SessionEnd has given up by then, by the next run.
+            emitted += serve_session_end_requests()
 
     return emitted
 
