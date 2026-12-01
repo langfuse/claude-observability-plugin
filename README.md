@@ -107,6 +107,55 @@ have yet and dry-runs unless given `--apply`:
 LANGFUSE_SECRET_KEY=sk-lf-... uv run --script scripts/backfill_missing_turns.py --days 30
 ```
 
+## Devin
+
+The same repo works as a [Devin plugin](https://docs.devin.ai/product-guides/plugins.md).
+Devin loads the root `hooks.json` (Claude Code keeps using `hooks/hooks.json`),
+which runs `hooks/devin_langfuse_hook.py`: a stdlib-only script that needs just
+`python3`, with no `uv` and no SDK.
+
+Devin has no transcript file, so the Devin traces are built from hook payloads:
+
+| Devin event | Langfuse |
+| --- | --- |
+| `UserPromptSubmit` | Opens a `Conversational Turn` root (type `agent`) whose input is the prompt |
+| `PreToolUse` | Records the tool's start time locally; nothing is sent |
+| `PostToolUse` | One `tool` observation with input, output and error (`ERROR` level on failure) |
+| `Stop` | Closes the root, with tool and error counts as its output |
+
+Each Devin prompt is one trace. Its trace id is derived from `session_id` and
+`prompt_id`, and the `sessionId` is the Devin session. Traces are tagged `devin`.
+Devin's hooks do not expose the assistant's reply text or token usage, so the
+Devin traces carry neither.
+
+To install for the whole org, go to Devin → Customize, choose the org scope,
+open Plugins, then the gear menu → **Edit manifest**. First add the two keys as
+org secrets:
+
+```json
+{
+  "requiredPlugins": [
+    {
+      "source": "github",
+      "repo": "Henry-Social/claude-observability-plugin",
+      "env": {
+        "LANGFUSE_PUBLIC_KEY": "secret:org:LANGFUSE_PUBLIC_KEY",
+        "LANGFUSE_SECRET_KEY": "secret:org:LANGFUSE_SECRET_KEY",
+        "LANGFUSE_BASE_URL": "https://us.cloud.langfuse.com",
+        "LANGFUSE_USER_ID": "devin"
+      }
+    }
+  ]
+}
+```
+
+To debug, set `CC_LANGFUSE_DEBUG=true` in that `env`. The log is written to
+`~/.cache/langfuse-devin/devin_langfuse_hook.log` on the Devin machine.
+
+The hook command finds the script through `$CLAUDE_PLUGIN_ROOT` or
+`$PLUGIN_ROOT`, then the current directory, then a cached path. If none of
+those work, it runs a one-time `find` and caches the result.
+
 ## Contributing
 
 See the [contributing guide](./CONTRIBUTING.md).

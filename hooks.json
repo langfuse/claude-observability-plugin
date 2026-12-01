@@ -1,0 +1,50 @@
+{
+  "UserPromptSubmit": [
+    {
+      "matcher": "",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "R=\"${CLAUDE_PLUGIN_ROOT:-${PLUGIN_ROOT:-$PWD}}\"; F=\"$R/hooks/devin_langfuse_hook.py\"; [ -f \"$F\" ] || F=\"$(cat \"$HOME/.cache/langfuse-devin/hook_path\" 2>/dev/null)\"; for D in \"$HOME\" /; do [ -f \"$F\" ] || F=\"$(find \"$D\" -xdev -maxdepth 8 -path \"*/hooks/devin_langfuse_hook.py\" -print -quit 2>/dev/null)\"; done; [ -f \"$F\" ] && exec python3 \"$F\"; exit 0",
+          "timeout": 30
+        }
+      ]
+    }
+  ],
+  "PreToolUse": [
+    {
+      "matcher": "",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "R=\"${CLAUDE_PLUGIN_ROOT:-${PLUGIN_ROOT:-$PWD}}\"; F=\"$R/hooks/devin_langfuse_hook.py\"; [ -f \"$F\" ] || F=\"$(cat \"$HOME/.cache/langfuse-devin/hook_path\" 2>/dev/null)\"; for D in \"$HOME\" /; do [ -f \"$F\" ] || F=\"$(find \"$D\" -xdev -maxdepth 8 -path \"*/hooks/devin_langfuse_hook.py\" -print -quit 2>/dev/null)\"; done; [ -f \"$F\" ] && exec python3 \"$F\"; exit 0",
+          "timeout": 30
+        }
+      ]
+    }
+  ],
+  "PostToolUse": [
+    {
+      "matcher": "",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "R=\"${CLAUDE_PLUGIN_ROOT:-${PLUGIN_ROOT:-$PWD}}\"; F=\"$R/hooks/devin_langfuse_hook.py\"; [ -f \"$F\" ] || F=\"$(cat \"$HOME/.cache/langfuse-devin/hook_path\" 2>/dev/null)\"; for D in \"$HOME\" /; do [ -f \"$F\" ] || F=\"$(find \"$D\" -xdev -maxdepth 8 -path \"*/hooks/devin_langfuse_hook.py\" -print -quit 2>/dev/null)\"; done; [ -f \"$F\" ] && exec python3 \"$F\"; exit 0",
+          "timeout": 30
+        }
+      ]
+    }
+  ],
+  "Stop": [
+    {
+      "matcher": "",
+      "hooks": [
+        {
+          "type": "command",
+          "command": "R=\"${CLAUDE_PLUGIN_ROOT:-${PLUGIN_ROOT:-$PWD}}\"; F=\"$R/hooks/devin_langfuse_hook.py\"; [ -f \"$F\" ] || F=\"$(cat \"$HOME/.cache/langfuse-devin/hook_path\" 2>/dev/null)\"; for D in \"$HOME\" /; do [ -f \"$F\" ] || F=\"$(find \"$D\" -xdev -maxdepth 8 -path \"*/hooks/devin_langfuse_hook.py\" -print -quit 2>/dev/null)\"; done; [ -f \"$F\" ] && exec python3 \"$F\"; exit 0",
+          "timeout": 30
+        }
+      ]
+    }
+  ]
+}

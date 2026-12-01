@@ -1,7 +1,7 @@
 {
   "name": "langfuse-observability",
   "description": "The Langfuse x Claude Code Observability Plugin",
-  "version": "1.2.2-henry.4",
+  "version": "1.2.2-henry.5",
   "author": {
     "name": "Langfuse"
   },
