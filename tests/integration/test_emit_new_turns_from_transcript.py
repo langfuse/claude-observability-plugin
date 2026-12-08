@@ -395,6 +395,174 @@ def test_teammate_turn_closed_before_transcript_exists_still_attaches_at_session
     assert teammate_span.output == {"role": "assistant", "content": "Patch ready."}
 
 
+def test_teammate_mid_turn_tool_use_not_frozen_and_attaches_at_stop_when_settled(
+    hook_module,
+    fake_langfuse,
+    isolated_hook_state,
+    tmp_path,
+):
+    """A teammate transcript ending mid-turn (pending tool_result) is not
+    frozen at Stop; once it ends on a settled assistant reply, the very next Stop
+    attaches it without waiting for SessionEnd."""
+    transcript = tmp_path / "transcript.jsonl"
+    launch_rows = [
+        {"type": "user", "uuid": "user-1", "timestamp": "2026-01-01T00:00:00.000Z",
+         "sessionId": "session-teammate-mid", "message": {"role": "user", "content": "Start a teammate."}},
+        {"type": "assistant", "uuid": "assistant-1", "timestamp": "2026-01-01T00:00:01.000Z",
+         "message": {"id": "msg-1", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "tool_use", "id": "toolu_builder", "name": "Agent",
+                                  "input": {"name": "builder-issue-4",
+                                            "taskKind": "in_process_teammate",
+                                            "prompt": "Build the fix."}}]}},
+        {"type": "user", "uuid": "tool-result-1", "timestamp": "2026-01-01T00:00:02.000Z",
+         "toolUseResult": {"status": "teammate_spawned", "name": "builder-issue-4",
+                           "agent_id": "builder-issue-4@session-test",
+                           "teammate_id": "builder-issue-4@session-test",
+                           "agent_type": "general-purpose", "team_name": "session-test"},
+         "message": {"role": "user", "content": [
+             {"type": "tool_result", "tool_use_id": "toolu_builder",
+              "content": [{"type": "text", "text": "Spawned successfully. agent_id: builder-issue-4@session-test"}]}]}},
+        {"type": "assistant", "uuid": "assistant-2", "timestamp": "2026-01-01T00:00:02.500Z",
+         "message": {"id": "msg-2", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "text", "text": "The teammate is running."}]}},
+    ]
+    transcript.write_text("\n".join(json.dumps(row) for row in launch_rows) + "\n", encoding="utf-8")
+
+    subagent_dir = tmp_path / "transcript" / "subagents"
+    subagent_dir.mkdir(parents=True)
+    (subagent_dir / "agent-abuilder-issue-4-03b96faf.meta.json").write_text(
+        json.dumps({
+            "agentType": "builder-issue-4",
+            "description": "Build issue 4",
+            "name": "builder-issue-4",
+            "taskKind": "in_process_teammate",
+        }),
+        encoding="utf-8",
+    )
+    teammate_jsonl = subagent_dir / "agent-abuilder-issue-4-03b96faf.jsonl"
+    mid_turn_rows = [
+        {"type": "user", "uuid": "builder-user-1", "timestamp": "2026-01-01T00:00:03.000Z",
+         "message": {"role": "user", "content": "Build the fix."}},
+        {"type": "assistant", "uuid": "builder-assistant-1", "timestamp": "2026-01-01T00:00:04.000Z",
+         "message": {"id": "msg-builder-1", "role": "assistant", "model": "claude-test",
+                     "stop_reason": "tool_use",
+                     "content": [{"type": "tool_use", "id": "toolu_read", "name": "Read",
+                                  "input": {"file_path": "README.md"}}]}},
+        {"type": "user", "uuid": "builder-tool-res-1", "timestamp": "2026-01-01T00:00:04.500Z",
+         "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_read",
+                                                  "content": "README"}]}},
+    ]
+    teammate_jsonl.write_text("\n".join(json.dumps(r) for r in mid_turn_rows) + "\n", encoding="utf-8")
+
+    config = hook_module.LangfuseConfig("public", "secret", "https://example.test", "user-1")
+
+    # Stop #1: teammate ends on tool_result -> root ships, teammate snapshot not frozen early.
+    hook_module.emit_new_turns_from_transcript(fake_langfuse, config, "session-teammate-mid", transcript)
+    names = [o.name for o in fake_langfuse.observations]
+    assert names.count("Conversational Turn") == 1
+    assert "Subagent: Build issue 4" not in names
+
+    # Teammate completes its turn with a settled final assistant message.
+    with teammate_jsonl.open("a", encoding="utf-8") as f:
+        f.write(json.dumps({
+            "type": "assistant",
+            "uuid": "builder-assistant-2",
+            "timestamp": "2026-01-01T00:00:06.000Z",
+            "message": {
+                "id": "msg-builder-2",
+                "role": "assistant",
+                "model": "claude-test",
+                "stop_reason": "end_turn",
+                "content": [{"type": "text", "text": "Patch ready."}],
+            },
+        }) + "\n")
+
+    # Stop #2 (no SessionEnd flush): now-settled teammate transcript attaches cleanly.
+    hook_module.emit_new_turns_from_transcript(fake_langfuse, config, "session-teammate-mid", transcript)
+    names = [o.name for o in fake_langfuse.observations]
+    assert names.count("Conversational Turn") == 1
+    teammate_span = next(o for o in fake_langfuse.observations if o.name == "Subagent: Build issue 4")
+    assert teammate_span.output == {"role": "assistant", "content": "Patch ready."}
+
+
+def test_teammate_turn_first_seen_already_closed_emits_root_at_stop_and_attaches_on_next_stop(
+    hook_module,
+    fake_langfuse,
+    isolated_hook_state,
+    tmp_path,
+):
+    """When a teammate turn arrives already closed by a follow-up user turn
+    before the teammate transcript finishes, its root still emits immediately at
+    Stop (safe against cancelled SessionEnd) and attaches the transcript at the
+    next Stop once ready."""
+    transcript = tmp_path / "transcript.jsonl"
+    rows = [
+        {"type": "user", "uuid": "user-1", "timestamp": "2026-01-01T00:00:00.000Z",
+         "sessionId": "session-teammate-batch", "message": {"role": "user", "content": "Start a teammate."}},
+        {"type": "assistant", "uuid": "assistant-1", "timestamp": "2026-01-01T00:00:01.000Z",
+         "message": {"id": "msg-1", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "tool_use", "id": "toolu_builder", "name": "Agent",
+                                  "input": {"name": "builder-issue-4",
+                                            "taskKind": "in_process_teammate",
+                                            "prompt": "Build the fix."}}]}},
+        {"type": "user", "uuid": "tool-result-1", "timestamp": "2026-01-01T00:00:02.000Z",
+         "toolUseResult": {"status": "teammate_spawned", "name": "builder-issue-4",
+                           "agent_id": "builder-issue-4@session-test",
+                           "teammate_id": "builder-issue-4@session-test",
+                           "agent_type": "general-purpose", "team_name": "session-test"},
+         "message": {"role": "user", "content": [
+             {"type": "tool_result", "tool_use_id": "toolu_builder",
+              "content": [{"type": "text", "text": "Spawned successfully. agent_id: builder-issue-4@session-test"}]}]}},
+        {"type": "assistant", "uuid": "assistant-2", "timestamp": "2026-01-01T00:00:02.500Z",
+         "message": {"id": "msg-2", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "text", "text": "The teammate is running."}]}},
+        {"type": "user", "uuid": "user-2", "timestamp": "2026-01-01T00:01:00.000Z",
+         "sessionId": "session-teammate-batch", "message": {"role": "user", "content": "Next turn."}},
+        {"type": "assistant", "uuid": "assistant-3", "timestamp": "2026-01-01T00:01:01.000Z",
+         "message": {"id": "msg-3", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "text", "text": "Ack."}]}},
+    ]
+    transcript.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    config = hook_module.LangfuseConfig("public", "secret", "https://example.test", "user-1")
+
+    # Stop #1 sees Turn 1 already closed by Turn 2, before teammate transcript exists:
+    # BOTH roots ship immediately at Stop.
+    hook_module.emit_new_turns_from_transcript(fake_langfuse, config, "session-teammate-batch", transcript)
+    names = [o.name for o in fake_langfuse.observations]
+    assert names.count("Conversational Turn") == 2
+    assert "Subagent: Build issue 4" not in names
+
+    # Teammate finishes before next Stop (still flush_deferred_agent_turns=False).
+    subagent_dir = tmp_path / "transcript" / "subagents"
+    subagent_dir.mkdir(parents=True)
+    (subagent_dir / "agent-abuilder-issue-4-03b96faf.meta.json").write_text(
+        json.dumps({
+            "agentType": "builder-issue-4",
+            "description": "Build issue 4",
+            "name": "builder-issue-4",
+            "taskKind": "in_process_teammate",
+        }),
+        encoding="utf-8",
+    )
+    (subagent_dir / "agent-abuilder-issue-4-03b96faf.jsonl").write_text(
+        "\n".join(json.dumps(row) for row in [
+            {"type": "user", "uuid": "builder-user-1", "timestamp": "2026-01-01T00:00:03.000Z",
+             "message": {"role": "user", "content": "Build the fix."}},
+            {"type": "assistant", "uuid": "builder-assistant-1", "timestamp": "2026-01-01T00:00:06.000Z",
+             "message": {"id": "msg-builder-1", "role": "assistant", "model": "claude-test",
+                         "stop_reason": "end_turn",
+                         "content": [{"type": "text", "text": "Patch ready."}]}},
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    hook_module.emit_new_turns_from_transcript(fake_langfuse, config, "session-teammate-batch", transcript)
+    names = [o.name for o in fake_langfuse.observations]
+    assert names.count("Conversational Turn") == 2
+    teammate_span = next(o for o in fake_langfuse.observations if o.name == "Subagent: Build issue 4")
+    assert teammate_span.output == {"role": "assistant", "content": "Patch ready."}
+
+
 def test_only_the_turn_root_span_is_marked_as_root(
     hook_module,
     fixture_transcript_path,

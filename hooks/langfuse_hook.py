@@ -1015,6 +1015,8 @@ def resolve_deferred_agent_turns(
     rows: List[Dict[str, Any]],
     session_state: SessionState,
     task_id_to_tool_use_id: Optional[Dict[str, str]] = None,
+    *,
+    subagent_transcripts_by_tool_use_id: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[List[List[Dict[str, Any]]], List[Dict[str, Any]]]:
     """Move task-notification rows from the batch to their deferred turns.
 
@@ -1070,7 +1072,20 @@ def resolve_deferred_agent_turns(
     for pending_turn in session_state.pending_agent_turns:
         if not isinstance(pending_turn, dict) or not isinstance(pending_turn.get("rows"), list):
             continue
-        if pending_turn.get("pending_tool_use_ids"):
+        pending_teammate_ids = pending_turn.get("pending_teammate_tool_use_ids")
+        if isinstance(pending_teammate_ids, list) and pending_teammate_ids:
+            remaining_teammate_ids = [
+                tool_use_id
+                for tool_use_id in pending_teammate_ids
+                if not is_teammate_transcript_ready(
+                    (subagent_transcripts_by_tool_use_id or {}).get(tool_use_id)
+                )
+            ]
+            if remaining_teammate_ids:
+                pending_turn["pending_teammate_tool_use_ids"] = remaining_teammate_ids
+            else:
+                pending_turn.pop("pending_teammate_tool_use_ids", None)
+        if pending_turn.get("pending_tool_use_ids") or pending_turn.get("pending_teammate_tool_use_ids"):
             still_pending.append(pending_turn)
             continue
         resolved_turn_row_lists.append(pending_turn["rows"])
@@ -1164,11 +1179,42 @@ def is_async_agent_launch_result(tool_result_entry: Any) -> bool:
 def is_teammate_launch_result(tool_result_entry: Any) -> bool:
     return isinstance(tool_result_entry, dict) and bool(tool_result_entry.get("is_teammate_launch"))
 
-def get_pending_agent_tool_use_ids(
-    turn: Turn,
-    *,
-    include_teammates: bool = False,
-) -> List[str]:
+def is_teammate_transcript_ready(subagent: Optional[Dict[str, Any]]) -> bool:
+    """True once a teammate transcript exists and ends on a settled assistant reply."""
+    if not isinstance(subagent, dict):
+        return False
+    path = subagent.get("path")
+    if not isinstance(path, Path):
+        return False
+    rows = read_subagent_jsonl(path)
+    if not rows:
+        return False
+    last_chat_role: Optional[str] = None
+    for row in reversed(rows):
+        if row.get("isMeta"):
+            continue
+        role = get_user_or_assistant_role_from_row(row)
+        if role in ("user", "assistant"):
+            last_chat_role = role
+            break
+    if last_chat_role != "assistant":
+        return False
+    turns = build_turns(rows)
+    if not turns or not turns[-1].assistant_msgs:
+        return False
+    last_assistant = turns[-1].assistant_msgs[-1]
+    if get_tool_use_blocks(get_content_from_row(last_assistant)):
+        return False
+    message = last_assistant.get("message")
+    if isinstance(message, dict) and "stop_reason" in message:
+        stop_reason = message.get("stop_reason")
+        if stop_reason is None or stop_reason == "tool_use":
+            return False
+    if turn_has_unresolved_async_activity(turns[-1]):
+        return False
+    return True
+
+def get_pending_agent_tool_use_ids(turn: Turn) -> List[str]:
     tool_use_ids: List[str] = []
     for assistant_message in turn.assistant_msgs:
         for tool_use_block in get_tool_use_blocks(get_content_from_row(assistant_message)):
@@ -1181,12 +1227,30 @@ def get_pending_agent_tool_use_ids(
             tool_result_entry = turn.tool_results_by_id.get(tool_use_id)
             if isinstance(tool_result_entry, dict) and tool_result_entry.get("final_content") is not None:
                 continue
-            # Defer open turns only on explicit async launches: sync agents and
-            # teammates never send task notifications. Closed teammate turns
-            # still defer via include_teammates=True so a transcript created or
-            # completed later attaches cleanly at SessionEnd.
-            if is_async_agent_launch_result(tool_result_entry) or (
-                include_teammates and is_teammate_launch_result(tool_result_entry)
+            # Defer only explicit async launches: sync agents and teammates
+            # never notify, so holding open turns on transcript existence would
+            # strand them when SessionEnd is cancelled.
+            if is_async_agent_launch_result(tool_result_entry):
+                tool_use_ids.append(tool_use_id)
+    return tool_use_ids
+
+def get_pending_teammate_tool_use_ids(
+    turn: Turn,
+    subagent_transcripts_by_tool_use_id: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> List[str]:
+    tool_use_ids: List[str] = []
+    for assistant_message in turn.assistant_msgs:
+        for tool_use_block in get_tool_use_blocks(get_content_from_row(assistant_message)):
+            if tool_use_block.get("name") not in ("Agent", "Task", "Workflow"):
+                continue
+            tool_use_id = str(tool_use_block.get("id") or "")
+            if not tool_use_id:
+                continue
+            tool_result_entry = turn.tool_results_by_id.get(tool_use_id)
+            if isinstance(tool_result_entry, dict) and tool_result_entry.get("final_content") is not None:
+                continue
+            if is_teammate_launch_result(tool_result_entry) and not is_teammate_transcript_ready(
+                (subagent_transcripts_by_tool_use_id or {}).get(tool_use_id)
             ):
                 tool_use_ids.append(tool_use_id)
     return tool_use_ids
@@ -1234,20 +1298,33 @@ def get_turns_to_emit(
     session_state: SessionState,
     *,
     flush_deferred_agent_turns: bool = False,
+    subagent_transcripts_by_tool_use_id: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Turn]:
     turns_to_emit: List[Turn] = []
     for turn in turns:
-        pending_agent_tool_use_ids = get_pending_agent_tool_use_ids(turn, include_teammates=True)
-        if pending_agent_tool_use_ids:
+        pending_agent_tool_use_ids = get_pending_agent_tool_use_ids(turn)
+        pending_teammate_tool_use_ids = get_pending_teammate_tool_use_ids(
+            turn, subagent_transcripts_by_tool_use_id
+        )
+        if pending_agent_tool_use_ids or pending_teammate_tool_use_ids:
             if flush_deferred_agent_turns:
-                debug(f"Emitting async agent turn without task notification: {pending_agent_tool_use_ids}")
+                debug(
+                    "Emitting async/teammate turn without final completion: "
+                    f"{pending_agent_tool_use_ids or pending_teammate_tool_use_ids}"
+                )
                 turns_to_emit.append(turn)
                 continue
-            session_state.pending_agent_turns.append({
+            pending_entry: Dict[str, Any] = {
                 "pending_tool_use_ids": pending_agent_tool_use_ids,
                 "rows": turn.rows,
-            })
-            debug(f"Deferred agent turn until task notification: {pending_agent_tool_use_ids}")
+            }
+            if pending_teammate_tool_use_ids:
+                pending_entry["pending_teammate_tool_use_ids"] = pending_teammate_tool_use_ids
+            session_state.pending_agent_turns.append(pending_entry)
+            debug(
+                "Deferred agent/teammate turn until completion: "
+                f"{pending_agent_tool_use_ids or pending_teammate_tool_use_ids}"
+            )
             continue
         turns_to_emit.append(turn)
     return turns_to_emit
@@ -1610,7 +1687,12 @@ def get_new_turns_from_transcript(
         rows = held_rows + rows
         session_state.open_turn = {}
 
-    deferred_turn_row_lists, rows = resolve_deferred_agent_turns(rows, session_state, task_id_to_tool_use_id)
+    deferred_turn_row_lists, rows = resolve_deferred_agent_turns(
+        rows,
+        session_state,
+        task_id_to_tool_use_id,
+        subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
+    )
 
     if flush_deferred_agent_turns and session_state.pending_agent_turns:
         flushed_row_lists = pop_all_deferred_agent_turn_row_lists(session_state)
@@ -2446,14 +2528,19 @@ def emit_single_tool_observation(
             # transcript on disk is not authoritative yet. No tool_result row
             # at all means the tool (sync agents included) is still executing,
             # so completeness must fail closed like the neighboring gates.
-            subagent_still_running = tool_result_entry is None or (
-                (
+            teammate_still_running = (
+                is_teammate_launch_result(tool_result_entry)
+                and not is_teammate_transcript_ready(subagent)
+            )
+            subagent_still_running = (
+                tool_result_entry is None
+                or teammate_still_running
+                or (
                     is_async_agent_launch_result(tool_result_entry)
-                    or is_teammate_launch_result(tool_result_entry)
-                )
-                and (
-                    not isinstance(tool_result_entry, dict)
-                    or tool_result_entry.get("final_content") is None
+                    and (
+                        not isinstance(tool_result_entry, dict)
+                        or tool_result_entry.get("final_content") is None
+                    )
                 )
             )
             if cursor.should_emit(f"subagent:{tool_use_id or tool_key}", complete=not subagent_still_running):
@@ -3364,6 +3451,51 @@ def emit_and_close_ready_turns(
     return emitted
 
 
+def _emit_ready_observations_of_turn(
+    langfuse: Langfuse,
+    session_id: str,
+    transcript_path: Path,
+    session_state: SessionState,
+    turn: Turn,
+    *,
+    user_id: Optional[str],
+    subagent_transcripts_by_tool_use_id: Dict[str, Dict[str, Any]],
+    trace_seed: Optional[str] = None,
+    parent_context: Optional[Tuple[str, str]] = None,
+    workflow_agent_transcripts_by_run_id: Optional[WorkflowAgentTranscriptsByRunId] = None,
+    session_history: Optional[SessionHistory] = None,
+) -> None:
+    user_row_uuid = turn.user_msg.get("uuid")
+    if not isinstance(user_row_uuid, str) or not user_row_uuid:
+        return
+    turn_num = session_state.turn_numbers.get(user_row_uuid)
+    if turn_num is None:
+        return
+    progress = session_state.turn_progress.get(user_row_uuid)
+    try:
+        progress = emit_turn(
+            langfuse,
+            session_id,
+            turn_num,
+            turn,
+            transcript_path,
+            user_id=user_id,
+            subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
+            progress=progress if isinstance(progress, dict) else None,
+            close=False,
+            trace_seed=trace_seed,
+            parent_context=parent_context,
+            workflow_agent_transcripts_by_run_id=workflow_agent_transcripts_by_run_id,
+            history_prefix=(
+                session_history.prefix_for_turn(user_row_uuid)
+                if session_history is not None
+                else None
+            ),
+        )
+        session_state.turn_progress[user_row_uuid] = progress
+    except Exception as e:
+        info(f"emitting ready observations of turn failed: {type(e).__name__}: {e}")
+
 def emit_ready_observations_of_open_turn(
     langfuse: Langfuse,
     session_id: str,
@@ -3400,36 +3532,19 @@ def emit_ready_observations_of_open_turn(
         # output forever; everything ships at the first clean Stop instead.
         debug("Open turn held: async activity unresolved (pending agent or undelivered notification)")
         return
-    user_row_uuid = trailing_turn.user_msg.get("uuid")
-    if not isinstance(user_row_uuid, str) or not user_row_uuid:
-        return
-    turn_num = session_state.turn_numbers.get(user_row_uuid)
-    if turn_num is None:
-        return
-    progress = session_state.turn_progress.get(user_row_uuid)
-    try:
-        progress = emit_turn(
-            langfuse,
-            session_id,
-            turn_num,
-            trailing_turn,
-            transcript_path,
-            user_id=user_id,
-            subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
-            progress=progress if isinstance(progress, dict) else None,
-            close=False,
-            trace_seed=trace_seed,
-            parent_context=parent_context,
-            workflow_agent_transcripts_by_run_id=workflow_agent_transcripts_by_run_id,
-            history_prefix=(
-                session_history.prefix_for_turn(user_row_uuid)
-                if session_history is not None
-                else None
-            ),
-        )
-        session_state.turn_progress[user_row_uuid] = progress
-    except Exception as e:
-        info(f"emitting ready observations of open turn failed: {type(e).__name__}: {e}")
+    _emit_ready_observations_of_turn(
+        langfuse,
+        session_id,
+        transcript_path,
+        session_state,
+        trailing_turn,
+        user_id=user_id,
+        subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
+        trace_seed=trace_seed,
+        parent_context=parent_context,
+        workflow_agent_transcripts_by_run_id=workflow_agent_transcripts_by_run_id,
+        session_history=session_history,
+    )
 
 def emit_new_turns_from_transcript(
     langfuse: Langfuse,
@@ -3474,7 +3589,31 @@ def emit_new_turns_from_transcript(
                 turns,
                 session_state,
                 flush_deferred_agent_turns=flush_deferred_agent_turns,
+                subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
             )
+            if not flush_deferred_agent_turns:
+                for turn in turns:
+                    # Closed turns deferred only for an unfinished teammate must
+                    # still ship their root + ready spans at Stop so a
+                    # cancelled SessionEnd never strands them.
+                    if (
+                        not get_pending_agent_tool_use_ids(turn)
+                        and get_pending_teammate_tool_use_ids(turn, subagent_transcripts_by_tool_use_id)
+                        and not turn_has_unresolved_async_activity(turn)
+                    ):
+                        _emit_ready_observations_of_turn(
+                            langfuse,
+                            session_id,
+                            transcript_path,
+                            session_state,
+                            turn,
+                            user_id=config.user_id,
+                            subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
+                            trace_seed=config.trace_seed,
+                            parent_context=config.parent_context,
+                            workflow_agent_transcripts_by_run_id=workflow_agent_transcripts_by_run_id,
+                            session_history=session_history,
+                        )
             emitted = emit_and_close_ready_turns(
                 langfuse,
                 session_id,
