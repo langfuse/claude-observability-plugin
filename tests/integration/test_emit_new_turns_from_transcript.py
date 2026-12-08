@@ -563,6 +563,143 @@ def test_teammate_turn_first_seen_already_closed_emits_root_at_stop_and_attaches
     assert teammate_span.output == {"role": "assistant", "content": "Patch ready."}
 
 
+def test_teammate_multi_turn_incremental_emission_across_stops_and_session_end(
+    hook_module,
+    fake_langfuse,
+    isolated_hook_state,
+    tmp_path,
+):
+    """A teammate stays alive across multiple inner team-message turns: settled
+    inner turns emit incrementally on each Stop under the same Subagent span
+    without freezing early or duplicating prior inner turns."""
+    transcript = tmp_path / "transcript.jsonl"
+    rows = [
+        {"type": "user", "uuid": "user-1", "timestamp": "2026-01-01T00:00:00.000Z",
+         "sessionId": "session-teammate-multi", "message": {"role": "user", "content": "Start a teammate."}},
+        {"type": "assistant", "uuid": "assistant-1", "timestamp": "2026-01-01T00:00:01.000Z",
+         "message": {"id": "msg-1", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "tool_use", "id": "toolu_builder", "name": "Agent",
+                                  "input": {"name": "builder-issue-4",
+                                            "taskKind": "in_process_teammate",
+                                            "prompt": "Build the fix."}}]}},
+        {"type": "user", "uuid": "tool-result-1", "timestamp": "2026-01-01T00:00:02.000Z",
+         "toolUseResult": {"status": "teammate_spawned", "name": "builder-issue-4",
+                           "agent_id": "builder-issue-4@session-test",
+                           "teammate_id": "builder-issue-4@session-test",
+                           "agent_type": "general-purpose", "team_name": "session-test"},
+         "message": {"role": "user", "content": [
+             {"type": "tool_result", "tool_use_id": "toolu_builder",
+              "content": [{"type": "text", "text": "Spawned successfully. agent_id: builder-issue-4@session-test"}]}]}},
+        {"type": "assistant", "uuid": "assistant-2", "timestamp": "2026-01-01T00:00:02.500Z",
+         "message": {"id": "msg-2", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "text", "text": "The teammate is running."}]}},
+        {"type": "user", "uuid": "user-2", "timestamp": "2026-01-01T00:01:00.000Z",
+         "sessionId": "session-teammate-multi", "message": {"role": "user", "content": "Carry on."}},
+        {"type": "assistant", "uuid": "assistant-3", "timestamp": "2026-01-01T00:01:01.000Z",
+         "message": {"id": "msg-3", "role": "assistant", "model": "claude-test",
+                     "content": [{"type": "text", "text": "Ack."}]}},
+    ]
+    transcript.write_text("\n".join(json.dumps(r) for r in rows) + "\n", encoding="utf-8")
+    config = hook_module.LangfuseConfig("public", "secret", "https://example.test", "user-1")
+
+    # Stop #1: both parent roots ship immediately before teammate JSONL exists.
+    hook_module.emit_new_turns_from_transcript(fake_langfuse, config, "session-teammate-multi", transcript)
+    assert [o.name for o in fake_langfuse.observations].count("Conversational Turn") == 2
+
+    subagent_dir = tmp_path / "transcript" / "subagents"
+    subagent_dir.mkdir(parents=True)
+    (subagent_dir / "agent-abuilder-issue-4-03b96faf.meta.json").write_text(
+        json.dumps({
+            "agentType": "builder-issue-4",
+            "description": "Build issue 4",
+            "name": "builder-issue-4",
+            "taskKind": "in_process_teammate",
+        }),
+        encoding="utf-8",
+    )
+    teammate_jsonl = subagent_dir / "agent-abuilder-issue-4-03b96faf.jsonl"
+    teammate_jsonl.write_text(
+        "\n".join(json.dumps(r) for r in [
+            {"type": "user", "uuid": "builder-user-1", "timestamp": "2026-01-01T00:00:03.000Z",
+             "message": {"role": "user", "content": "First check."}},
+            {"type": "assistant", "uuid": "builder-assistant-1", "timestamp": "2026-01-01T00:00:06.000Z",
+             "message": {"id": "msg-builder-1", "role": "assistant", "model": "claude-test",
+                         "stop_reason": "end_turn",
+                         "content": [{"type": "text", "text": "First check done."}]}},
+        ]) + "\n",
+        encoding="utf-8",
+    )
+
+    # Stop #2 (no SessionEnd): opens the Subagent span and emits inner Turn 1.
+    hook_module.emit_new_turns_from_transcript(fake_langfuse, config, "session-teammate-multi", transcript)
+    subagent_spans = [o for o in fake_langfuse.observations if o.name == "Subagent: Build issue 4"]
+    assert len(subagent_spans) == 1
+    teammate_span = subagent_spans[0]
+    subagent_llms = [o for o in fake_langfuse.observations if o.name == "Subagent LLM Call"]
+    assert len(subagent_llms) == 1
+    assert subagent_llms[0].kwargs["output"]["content"] == "First check done."
+
+    # Teammate receives inner Turn 2 (tool call + final reply).
+    with teammate_jsonl.open("a", encoding="utf-8") as f:
+        for r in [
+            {"type": "user", "uuid": "builder-user-2", "timestamp": "2026-01-01T00:02:00.000Z",
+             "message": {"role": "user", "content": "Apply fix."}},
+            {"type": "assistant", "uuid": "builder-assistant-2a", "timestamp": "2026-01-01T00:02:01.000Z",
+             "message": {"id": "msg-builder-2a", "role": "assistant", "model": "claude-test",
+                         "stop_reason": "tool_use",
+                         "content": [{"type": "tool_use", "id": "toolu_tm_read", "name": "Read",
+                                      "input": {"file_path": "app.py"}}]}},
+            {"type": "user", "uuid": "builder-tr-2", "timestamp": "2026-01-01T00:02:02.000Z",
+             "message": {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "toolu_tm_read",
+                                                      "content": "print(1)"}]}},
+            {"type": "assistant", "uuid": "builder-assistant-2b", "timestamp": "2026-01-01T00:02:05.000Z",
+             "message": {"id": "msg-builder-2b", "role": "assistant", "model": "claude-test",
+                         "stop_reason": "end_turn",
+                         "content": [{"type": "text", "text": "Second fix done."}]}},
+        ]:
+            f.write(json.dumps(r) + "\n")
+
+    # Stop #3 (no SessionEnd): attaches inner Turn 2 onto the SAME Subagent span
+    # without duplicating the Subagent span or Turn 1's LLM call.
+    hook_module.emit_new_turns_from_transcript(fake_langfuse, config, "session-teammate-multi", transcript)
+    assert len([o for o in fake_langfuse.observations if o.name == "Subagent: Build issue 4"]) == 1
+    subagent_llms = [o for o in fake_langfuse.observations if o.name == "Subagent LLM Call"]
+    assert len(subagent_llms) == 3
+    assert subagent_llms[-1].kwargs["output"]["content"] == "Second fix done."
+    assert subagent_llms[-1]._otel_span.parent.get_span_context().span_id == int(teammate_span.id, 16)
+    read_tools = [o for o in fake_langfuse.observations if o.name == "Tool: Read"]
+    assert len(read_tools) == 1
+    assert read_tools[0]._otel_span.parent.get_span_context().span_id == int(teammate_span.id, 16)
+
+    # Teammate starts inner Turn 3 (in-flight tool_use) -> Stop #4 must not freeze it early.
+    with teammate_jsonl.open("a", encoding="utf-8") as f:
+        for r in [
+            {"type": "user", "uuid": "builder-user-3", "timestamp": "2026-01-01T00:03:00.000Z",
+             "message": {"role": "user", "content": "Verify fix."}},
+            {"type": "assistant", "uuid": "builder-assistant-3", "timestamp": "2026-01-01T00:03:01.000Z",
+             "message": {"id": "msg-builder-3", "role": "assistant", "model": "claude-test",
+                         "stop_reason": "tool_use",
+                         "content": [{"type": "tool_use", "id": "toolu_tm_bash", "name": "Bash",
+                                      "input": {"command": "pytest"}}]}},
+        ]:
+            f.write(json.dumps(r) + "\n")
+
+    hook_module.emit_new_turns_from_transcript(fake_langfuse, config, "session-teammate-multi", transcript)
+    assert len([o for o in fake_langfuse.observations if o.name == "Subagent LLM Call"]) == 3
+
+    # SessionEnd flushes the remaining open inner turn onto the same Subagent span
+    # and clears pending_agent_turns without duplicating parent roots.
+    hook_module.emit_new_turns_from_transcript(
+        fake_langfuse, config, "session-teammate-multi", transcript, flush_deferred_agent_turns=True,
+    )
+    assert [o.name for o in fake_langfuse.observations].count("Conversational Turn") == 2
+    assert len([o for o in fake_langfuse.observations if o.name == "Subagent: Build issue 4"]) == 1
+    assert len([o for o in fake_langfuse.observations if o.name == "Subagent LLM Call"]) == 4
+    bash_tools = [o for o in fake_langfuse.observations if o.name == "Tool: Bash"]
+    assert len(bash_tools) == 1
+    assert bash_tools[0]._otel_span.parent.get_span_context().span_id == int(teammate_span.id, 16)
+
+
 def test_only_the_turn_root_span_is_marked_as_root(
     hook_module,
     fixture_transcript_path,

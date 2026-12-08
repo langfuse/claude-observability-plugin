@@ -1015,8 +1015,6 @@ def resolve_deferred_agent_turns(
     rows: List[Dict[str, Any]],
     session_state: SessionState,
     task_id_to_tool_use_id: Optional[Dict[str, str]] = None,
-    *,
-    subagent_transcripts_by_tool_use_id: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> Tuple[List[List[Dict[str, Any]]], List[Dict[str, Any]]]:
     """Move task-notification rows from the batch to their deferred turns.
 
@@ -1072,19 +1070,6 @@ def resolve_deferred_agent_turns(
     for pending_turn in session_state.pending_agent_turns:
         if not isinstance(pending_turn, dict) or not isinstance(pending_turn.get("rows"), list):
             continue
-        pending_teammate_ids = pending_turn.get("pending_teammate_tool_use_ids")
-        if isinstance(pending_teammate_ids, list) and pending_teammate_ids:
-            remaining_teammate_ids = [
-                tool_use_id
-                for tool_use_id in pending_teammate_ids
-                if not is_teammate_transcript_ready(
-                    (subagent_transcripts_by_tool_use_id or {}).get(tool_use_id)
-                )
-            ]
-            if remaining_teammate_ids:
-                pending_turn["pending_teammate_tool_use_ids"] = remaining_teammate_ids
-            else:
-                pending_turn.pop("pending_teammate_tool_use_ids", None)
         if pending_turn.get("pending_tool_use_ids") or pending_turn.get("pending_teammate_tool_use_ids"):
             still_pending.append(pending_turn)
             continue
@@ -1234,10 +1219,8 @@ def get_pending_agent_tool_use_ids(turn: Turn) -> List[str]:
                 tool_use_ids.append(tool_use_id)
     return tool_use_ids
 
-def get_pending_teammate_tool_use_ids(
-    turn: Turn,
-    subagent_transcripts_by_tool_use_id: Optional[Dict[str, Dict[str, Any]]] = None,
-) -> List[str]:
+def get_pending_teammate_tool_use_ids(turn: Turn) -> List[str]:
+    """Teammate launches stay active across inner turns until SessionEnd."""
     tool_use_ids: List[str] = []
     for assistant_message in turn.assistant_msgs:
         for tool_use_block in get_tool_use_blocks(get_content_from_row(assistant_message)):
@@ -1249,9 +1232,7 @@ def get_pending_teammate_tool_use_ids(
             tool_result_entry = turn.tool_results_by_id.get(tool_use_id)
             if isinstance(tool_result_entry, dict) and tool_result_entry.get("final_content") is not None:
                 continue
-            if is_teammate_launch_result(tool_result_entry) and not is_teammate_transcript_ready(
-                (subagent_transcripts_by_tool_use_id or {}).get(tool_use_id)
-            ):
+            if is_teammate_launch_result(tool_result_entry):
                 tool_use_ids.append(tool_use_id)
     return tool_use_ids
 
@@ -1298,14 +1279,11 @@ def get_turns_to_emit(
     session_state: SessionState,
     *,
     flush_deferred_agent_turns: bool = False,
-    subagent_transcripts_by_tool_use_id: Optional[Dict[str, Dict[str, Any]]] = None,
 ) -> List[Turn]:
     turns_to_emit: List[Turn] = []
     for turn in turns:
         pending_agent_tool_use_ids = get_pending_agent_tool_use_ids(turn)
-        pending_teammate_tool_use_ids = get_pending_teammate_tool_use_ids(
-            turn, subagent_transcripts_by_tool_use_id
-        )
+        pending_teammate_tool_use_ids = get_pending_teammate_tool_use_ids(turn)
         if pending_agent_tool_use_ids or pending_teammate_tool_use_ids:
             if flush_deferred_agent_turns:
                 debug(
@@ -1687,12 +1665,7 @@ def get_new_turns_from_transcript(
         rows = held_rows + rows
         session_state.open_turn = {}
 
-    deferred_turn_row_lists, rows = resolve_deferred_agent_turns(
-        rows,
-        session_state,
-        task_id_to_tool_use_id,
-        subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
-    )
+    deferred_turn_row_lists, rows = resolve_deferred_agent_turns(rows, session_state, task_id_to_tool_use_id)
 
     if flush_deferred_agent_turns and session_state.pending_agent_turns:
         flushed_row_lists = pop_all_deferred_agent_turn_row_lists(session_state)
@@ -2423,14 +2396,28 @@ class EmissionCursor:
     emitted: set
     completed_only: bool = False
     newly_emitted: List[str] = field(default_factory=list)
+    subagent_span_ids: Dict[str, str] = field(default_factory=dict)
+    trace_id: Optional[str] = None
+    key_prefix: str = ""
+
+    def scoped(self, prefix: str, *, completed_only: Optional[bool] = None) -> "EmissionCursor":
+        return EmissionCursor(
+            emitted=self.emitted,
+            completed_only=self.completed_only if completed_only is None else completed_only,
+            newly_emitted=self.newly_emitted,
+            subagent_span_ids=self.subagent_span_ids,
+            trace_id=self.trace_id,
+            key_prefix=f"{self.key_prefix}{prefix}",
+        )
 
     def should_emit(self, key: str, complete: bool = True) -> bool:
-        if key in self.emitted:
+        scoped_key = f"{self.key_prefix}{key}" if self.key_prefix else key
+        if scoped_key in self.emitted:
             return False
         if self.completed_only and not complete:
             return False
-        self.emitted.add(key)
-        self.newly_emitted.append(key)
+        self.emitted.add(scoped_key)
+        self.newly_emitted.append(scoped_key)
         return True
 
 
@@ -2524,33 +2511,37 @@ def emit_single_tool_observation(
                 "ready_timestamp": tool_result.final_result_timestamp,
             })
         else:
-            # Without a final result the subagent may still be running: its
-            # transcript on disk is not authoritative yet. No tool_result row
-            # at all means the tool (sync agents included) is still executing,
-            # so completeness must fail closed like the neighboring gates.
-            teammate_still_running = (
-                is_teammate_launch_result(tool_result_entry)
-                and not is_teammate_transcript_ready(subagent)
-            )
-            subagent_still_running = (
-                tool_result_entry is None
-                or teammate_still_running
-                or (
+            subagent_scope = tool_use_id or tool_key
+            if is_teammate_launch_result(tool_result_entry):
+                subagent_end_timestamp = emit_teammate_subagent_observations(
+                    langfuse,
+                    parent_otel_span,
+                    subagent,
+                    tool_use_timestamp,
+                    cursor=cursor,
+                    subagent_scope=subagent_scope,
+                    subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
+                )
+            else:
+                # Without a final result the subagent may still be running: its
+                # transcript on disk is not authoritative yet. No tool_result row
+                # at all means the tool (sync agents included) is still executing,
+                # so completeness must fail closed like the neighboring gates.
+                subagent_still_running = tool_result_entry is None or (
                     is_async_agent_launch_result(tool_result_entry)
                     and (
                         not isinstance(tool_result_entry, dict)
                         or tool_result_entry.get("final_content") is None
                     )
                 )
-            )
-            if cursor.should_emit(f"subagent:{tool_use_id or tool_key}", complete=not subagent_still_running):
-                subagent_end_timestamp = emit_subagent_observations(
-                    langfuse,
-                    parent_otel_span,
-                    subagent,
-                    tool_use_timestamp,
-                    subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
-                )
+                if cursor.should_emit(f"subagent:{subagent_scope}", complete=not subagent_still_running):
+                    subagent_end_timestamp = emit_subagent_observations(
+                        langfuse,
+                        parent_otel_span,
+                        subagent,
+                        tool_use_timestamp,
+                        subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
+                    )
 
     workflow_end_timestamp = None
     if workflow_agents:
@@ -3007,6 +2998,114 @@ def emit_workflow_agent_observations(
         latest_end_timestamp = _get_latest_timestamp(latest_end_timestamp, agent_end_timestamp)
     return latest_end_timestamp
 
+def emit_teammate_subagent_observations(
+    langfuse: Langfuse,
+    parent_otel_span: Any,
+    subagent: Dict[str, Any],
+    start_timestamp: Optional[datetime],
+    *,
+    cursor: EmissionCursor,
+    subagent_scope: str,
+    subagent_transcripts_by_tool_use_id: Optional[Dict[str, Dict[str, Any]]] = None,
+) -> Optional[datetime]:
+    """Emit a teammate transcript incrementally across Stop/SessionEnd firings.
+
+    Teammates stay alive across multiple team-message turns in one JSONL file.
+    Once the first turn settles (or on SessionEnd flush), open the `Subagent`
+    container span, persist its span_id in cursor.subagent_span_ids, and attach
+    subsequent inner turns incrementally via scoped cursor keys and a
+    remote-parent carrier without duplicating earlier inner turns.
+    """
+    path = subagent.get("path")
+    if not isinstance(path, Path):
+        return None
+    rows = read_subagent_jsonl(path)
+    if rows is None:
+        return None
+    turns = build_turns(rows)
+    if not turns:
+        return None
+
+    trailing_ready = is_teammate_transcript_ready(subagent)
+    has_settled_turn = len(turns) > 1 or trailing_ready
+    existing_span_id = cursor.subagent_span_ids.get(subagent_scope)
+
+    first_turn = turns[0]
+    subagent_start_timestamp = start_timestamp or parse_timestamp(first_turn.user_msg)
+    subagent_span = None
+    if not is_valid_span_id_hex(existing_span_id):
+        if cursor.completed_only and not has_settled_turn:
+            return None
+        subagent_input_text, subagent_input_meta = truncate_text(
+            extract_text_from_content(get_content_from_row(first_turn.user_msg))
+        )
+        description = subagent.get("description")
+        span_name = f"Subagent: {description}" if isinstance(description, str) and description else "Subagent"
+        subagent_metadata: Dict[str, Any] = {
+            "agent_type": subagent.get("agent_type"),
+            "description": description,
+            "transcript_path": get_short_transcript_path_for_metadata(path),
+            "user_text": subagent_input_meta,
+        }
+        subagent_span = _start_backdated(
+            langfuse,
+            name=span_name,
+            as_type="span",
+            start_time=subagent_start_timestamp,
+            parent_otel_span=parent_otel_span,
+            input={"role": "user", "content": subagent_input_text},
+            metadata=subagent_metadata,
+            **get_status_kwargs(get_worst_turn_status(turns)),
+        )
+        span_id = getattr(subagent_span, "id", None)
+        if is_valid_span_id_hex(span_id):
+            cursor.subagent_span_ids[subagent_scope] = span_id
+        subagent_parent_otel_span = subagent_span._otel_span
+    else:
+        subagent_parent_otel_span = remote_span_parent(cursor.trace_id, existing_span_id) or parent_otel_span
+
+    latest_end_timestamp = subagent_start_timestamp
+    previous_start_timestamp = subagent_start_timestamp
+    subagent_history: List[Dict[str, Any]] = []
+    for inner_idx, inner_turn in enumerate(turns):
+        is_last_turn = inner_idx == len(turns) - 1
+        inner_completed_only = cursor.completed_only and is_last_turn and not trailing_ready
+        inner_turn_key = str(inner_turn.user_msg.get("uuid") or f"idx:{inner_idx}")
+        inner_cursor = cursor.scoped(
+            f"subagent:{subagent_scope}:turn:{inner_turn_key}:",
+            completed_only=inner_completed_only,
+        )
+        latest_turn_timestamp = emit_turn_observations(
+            langfuse,
+            subagent_parent_otel_span,
+            inner_turn,
+            previous_start_timestamp,
+            generation_name="Subagent LLM Call",
+            subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
+            cursor=inner_cursor,
+            history_prefix=list(subagent_history),
+        )
+        subagent_history.extend(build_turn_history_messages(inner_turn))
+        latest_end_timestamp = _get_latest_timestamp(latest_end_timestamp, latest_turn_timestamp)
+        if latest_turn_timestamp is not None:
+            previous_start_timestamp = latest_turn_timestamp
+
+    if subagent_span is not None:
+        output_turn = turns[-1] if (not cursor.completed_only or trailing_ready) else turns[-2]
+        last_assistant = output_turn.assistant_msgs[-1]
+        subagent_output_text, _ = truncate_text(
+            extract_text_from_content(get_content_from_row(last_assistant))
+        )
+        subagent_span.update(output={"role": "assistant", "content": subagent_output_text})
+        subagent_span.end(
+            end_time=to_otel_nanoseconds(
+                _get_latest_timestamp(latest_end_timestamp, subagent_start_timestamp)
+            )
+        )
+
+    return latest_end_timestamp
+
+
 def emit_subagent_observations(langfuse: Langfuse, parent_otel_span: Any,
                                subagent: Dict[str, Any],
                                start_timestamp: Optional[datetime],
@@ -3229,6 +3328,23 @@ def remote_parent(langfuse: Langfuse, session_id: str, user_row_uuid: Any,
         return None
 
 
+def remote_span_parent(trace_id: Optional[str], span_id: Optional[str]) -> Optional[Any]:
+    """Return a carrier pinning an already-exported span as parent."""
+    if not _is_valid_trace_id_hex(trace_id) or not is_valid_span_id_hex(span_id):
+        return None
+    try:
+        parent_context = otel_trace_api.SpanContext(
+            trace_id=int(trace_id, 16),
+            span_id=int(span_id, 16),
+            trace_flags=otel_trace_api.TraceFlags(0x01),
+            is_remote=False,
+        )
+        return otel_trace_api.NonRecordingSpan(parent_context)
+    except Exception as e:
+        debug(f"remote_span_parent failed: {e}")
+        return None
+
+
 def open_turn_root_span(langfuse: Langfuse, session_id: str, turn_num: int, turn: Turn,
                         transcript_path: Path, trace_seed: Optional[str] = None,
                         parent_context: Optional[Tuple[str, str]] = None) -> Any:
@@ -3327,9 +3443,21 @@ def emit_turn(langfuse: Langfuse, session_id: str, turn_num: int,
     turn_has_unresolved_async_activity).
     """
     progress = dict(progress or {})
+    trace_id = progress.get("trace_id") or (parent_context[0] if parent_context else None)
+    if not _is_valid_trace_id_hex(trace_id) and isinstance(turn.user_msg.get("uuid"), str) and turn.user_msg.get("uuid"):
+        try:
+            trace_id = langfuse.create_trace_id(seed=f"{session_id}:{turn.user_msg.get('uuid')}")
+        except Exception:
+            trace_id = None
     cursor = EmissionCursor(
         emitted=set(k for k in (progress.get("emitted_keys") or []) if isinstance(k, str)),
         completed_only=not close,
+        subagent_span_ids={
+            k: v
+            for k, v in (progress.get("subagent_span_ids") or {}).items()
+            if isinstance(k, str) and isinstance(v, str)
+        },
+        trace_id=trace_id if _is_valid_trace_id_hex(trace_id) else None,
     )
     if parent_context is None:
         attribute_propagation = propagate_attributes(
@@ -3354,6 +3482,8 @@ def emit_turn(langfuse: Langfuse, session_id: str, turn_num: int,
             root_span_id = getattr(trace_span, "id", None)
             progress["root_span_id"] = root_span_id
             progress["trace_id"] = getattr(trace_span, "trace_id", None)
+            if _is_valid_trace_id_hex(progress.get("trace_id")):
+                cursor.trace_id = progress["trace_id"]
             parent_otel_span = trace_span._otel_span
         else:
             # Root span exported by an earlier firing: attach children to it
@@ -3382,6 +3512,8 @@ def emit_turn(langfuse: Langfuse, session_id: str, turn_num: int,
                 end_time=to_otel_nanoseconds(get_root_span_end_time(turn, obs_end_ts))
             )
     progress["emitted_keys"] = sorted(cursor.emitted)
+    if cursor.subagent_span_ids:
+        progress["subagent_span_ids"] = dict(cursor.subagent_span_ids)
     return progress
 
 
@@ -3546,6 +3678,49 @@ def emit_ready_observations_of_open_turn(
         session_history=session_history,
     )
 
+def emit_ready_observations_of_deferred_teammate_turns(
+    langfuse: Langfuse,
+    session_id: str,
+    transcript_path: Path,
+    session_state: SessionState,
+    task_id_to_tool_use_id: Dict[str, str],
+    *,
+    user_id: Optional[str],
+    subagent_transcripts_by_tool_use_id: Dict[str, Dict[str, Any]],
+    trace_seed: Optional[str] = None,
+    parent_context: Optional[Tuple[str, str]] = None,
+    workflow_agent_transcripts_by_run_id: Optional[WorkflowAgentTranscriptsByRunId] = None,
+    session_history: Optional[SessionHistory] = None,
+) -> None:
+    """Emit roots + settled teammate inner turns on each Stop without waiting for SessionEnd."""
+    for pending_turn in session_state.pending_agent_turns:
+        if not isinstance(pending_turn, dict):
+            continue
+        if pending_turn.get("pending_tool_use_ids"):
+            continue
+        if not pending_turn.get("pending_teammate_tool_use_ids"):
+            continue
+        pending_rows = pending_turn.get("rows")
+        if not isinstance(pending_rows, list) or not pending_rows:
+            continue
+        for turn in build_turns(pending_rows, task_id_to_tool_use_id):
+            if turn_has_unresolved_async_activity(turn):
+                continue
+            _emit_ready_observations_of_turn(
+                langfuse,
+                session_id,
+                transcript_path,
+                session_state,
+                turn,
+                user_id=user_id,
+                subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
+                trace_seed=trace_seed,
+                parent_context=parent_context,
+                workflow_agent_transcripts_by_run_id=workflow_agent_transcripts_by_run_id,
+                session_history=session_history,
+            )
+
+
 def emit_new_turns_from_transcript(
     langfuse: Langfuse,
     config: LangfuseConfig,
@@ -3577,7 +3752,7 @@ def emit_new_turns_from_transcript(
 
         # One full-file pass per firing serves every turn emitted below.
         session_history = None
-        if turns or session_state.open_turn:
+        if turns or session_state.open_turn or session_state.pending_agent_turns:
             session_history = build_session_history(
                 transcript_path,
                 get_task_id_to_tool_use_id(subagent_transcripts_by_tool_use_id),
@@ -3589,37 +3764,28 @@ def emit_new_turns_from_transcript(
                 turns,
                 session_state,
                 flush_deferred_agent_turns=flush_deferred_agent_turns,
-                subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
             )
-            if not flush_deferred_agent_turns:
-                for turn in turns:
-                    # Closed turns deferred only for an unfinished teammate must
-                    # still ship their root + ready spans at Stop so a
-                    # cancelled SessionEnd never strands them.
-                    if (
-                        not get_pending_agent_tool_use_ids(turn)
-                        and get_pending_teammate_tool_use_ids(turn, subagent_transcripts_by_tool_use_id)
-                        and not turn_has_unresolved_async_activity(turn)
-                    ):
-                        _emit_ready_observations_of_turn(
-                            langfuse,
-                            session_id,
-                            transcript_path,
-                            session_state,
-                            turn,
-                            user_id=config.user_id,
-                            subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
-                            trace_seed=config.trace_seed,
-                            parent_context=config.parent_context,
-                            workflow_agent_transcripts_by_run_id=workflow_agent_transcripts_by_run_id,
-                            session_history=session_history,
-                        )
             emitted = emit_and_close_ready_turns(
                 langfuse,
                 session_id,
                 transcript_path,
                 turns_to_emit,
                 session_state,
+                user_id=config.user_id,
+                subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
+                trace_seed=config.trace_seed,
+                parent_context=config.parent_context,
+                workflow_agent_transcripts_by_run_id=workflow_agent_transcripts_by_run_id,
+                session_history=session_history,
+            )
+
+        if not flush_deferred_agent_turns and session_state.pending_agent_turns:
+            emit_ready_observations_of_deferred_teammate_turns(
+                langfuse,
+                session_id,
+                transcript_path,
+                session_state,
+                get_task_id_to_tool_use_id(subagent_transcripts_by_tool_use_id),
                 user_id=config.user_id,
                 subagent_transcripts_by_tool_use_id=subagent_transcripts_by_tool_use_id,
                 trace_seed=config.trace_seed,
