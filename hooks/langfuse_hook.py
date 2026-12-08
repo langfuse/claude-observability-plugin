@@ -16,6 +16,8 @@ import json
 import logging
 import os
 import random
+import re
+import subprocess
 import sys
 import threading
 import time
@@ -41,6 +43,7 @@ SKILL_TAGS = (_opt("CC_LANGFUSE_SKILL_TAGS") or "true").lower() == "true"
 CAPTURE_SKILL_CONTENT = _opt("CC_LANGFUSE_CAPTURE_SKILL_CONTENT").lower() == "true"
 CAPTURE_IMAGES = (_opt("CC_LANGFUSE_CAPTURE_IMAGES") or "true").lower() == "true"
 OPERATOR_TAGS_VAR = "CC_LANGFUSE_TRACE_TAGS"
+TRACE_NAME_VAR = "CC_LANGFUSE_TRACE_NAME"
 try:
     MAX_CHARS = int(_opt("CC_LANGFUSE_MAX_CHARS") or "20000")
 except ValueError:
@@ -99,6 +102,7 @@ def parse_operator_tags(raw: str) -> Tuple[List[str], str]:
     return tags, warning
 
 OPERATOR_TAGS, _OPERATOR_TAGS_WARNING = parse_operator_tags(_opt(OPERATOR_TAGS_VAR))
+TRACE_NAME_TEMPLATE = _opt(TRACE_NAME_VAR).strip()
 
 
 # ----------------- Paths -----------------
@@ -2035,6 +2039,55 @@ def collect_subagent_skill_tags(
 
 # Constant on purpose: a shared trace name keeps Langfuse name-based grouping usable.
 TRACE_NAME = "Claude Code Turn"
+TRACE_NAME_PLACEHOLDER = re.compile(r"\{(\w+)\}")
+
+def git_location(cwd: str) -> Dict[str, str]:
+    """Return the main repository name and, for a linked worktree, its folder
+    name. Best effort: outside a repository, or without git, returns {}."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--path-format=absolute",
+             "--git-dir", "--git-common-dir", "--show-toplevel"],
+            capture_output=True, text=True, timeout=2, check=True,
+        ).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if len(out) != 3:
+        return {}
+    git_dir, common_dir, toplevel = (Path(line) for line in out)
+    if git_dir == common_dir:
+        # Main checkout or submodule: the checkout itself names the repository.
+        return {"repo": toplevel.name, "worktree": ""}
+    # Linked worktree: name the repository that owns the shared git dir.
+    if common_dir.name == ".git":
+        repo = common_dir.parent.name
+    else:
+        repo = common_dir.name.removesuffix(".git")
+    return {"repo": repo, "worktree": toplevel.name}
+
+def get_trace_name(turn: Turn) -> str:
+    """Render CC_LANGFUSE_TRACE_NAME for the turn, or the default name.
+
+    Placeholders: {project} (cwd folder), {repo} (main repository folder, the
+    same for every worktree), {branch}, {worktree} (linked worktree folder,
+    empty in the main checkout). Unknown placeholders render empty. Only bare
+    {name} placeholders are replaced, so no template can make rendering fail.
+    """
+    if not TRACE_NAME_TEMPLATE:
+        return TRACE_NAME
+    cwd = turn.user_msg.get("cwd")
+    cwd = cwd if isinstance(cwd, str) else ""
+    branch = turn.user_msg.get("gitBranch")
+    fields: Dict[str, str] = {
+        "project": Path(cwd).name if cwd else "",
+        "branch": branch if isinstance(branch, str) else "",
+        "worktree": "",
+    }
+    fields["repo"] = fields["project"]
+    if cwd:
+        fields.update(git_location(cwd))
+    name = TRACE_NAME_PLACEHOLDER.sub(lambda m: fields.get(m.group(1), ""), TRACE_NAME_TEMPLATE)
+    return name.strip() or TRACE_NAME
 
 def get_trace_tags(
     turn: Turn,
@@ -3224,7 +3277,7 @@ def emit_turn(langfuse: Langfuse, session_id: str, turn_num: int,
         attribute_propagation = propagate_attributes(
             session_id=session_id,
             user_id=user_id,
-            trace_name=TRACE_NAME,
+            trace_name=get_trace_name(turn),
             tags=get_trace_tags(turn, subagent_transcripts_by_tool_use_id),
         )
     else:
