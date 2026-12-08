@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import random
+import re
 import sys
 import threading
 import time
@@ -24,7 +25,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 
 # ----------------- Configuration -----------------
@@ -1014,8 +1015,54 @@ def get_result_from_task_notification(row: Dict[str, Any]) -> str:
     return result if result is not None else notification_text
 
 
+_BACKGROUND_TASK_LAUNCH_PATTERNS = (
+    re.compile(
+        r"(?<![\"'])\bCommand running in background with ID:\s*`?([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)`?(?![A-Za-z0-9_\"'-])",
+        re.IGNORECASE,
+    ),
+    re.compile(
+        r"(?<![\"'])\bmoved to (?:the )?background as task\s+`?([A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*)`?(?![A-Za-z0-9_\"'-])",
+        re.IGNORECASE,
+    ),
+)
+
+
+def _extract_structured_background_task_id(row: Dict[str, Any]) -> Optional[str]:
+    tool_use_result = row.get("toolUseResult")
+    if not isinstance(tool_use_result, dict):
+        return None
+    task_id = tool_use_result.get("backgroundTaskId")
+    if isinstance(task_id, str) and task_id.strip():
+        return task_id.strip()
+    return None
+
+
+def _extract_background_launch_task_ids_from_text(text: str) -> List[str]:
+    if not text:
+        return []
+    task_ids: List[str] = []
+    for pattern in _BACKGROUND_TASK_LAUNCH_PATTERNS:
+        for match in pattern.finditer(text):
+            task_id = match.group(1)
+            if task_id:
+                task_ids.append(task_id)
+    return task_ids
+
+
+def merge_task_id_to_tool_use_id(
+    base: Optional[Dict[str, str]],
+    fallback: Dict[str, str],
+) -> Dict[str, str]:
+    """Merge task-id -> tool_use_id maps without overwriting existing entries."""
+    merged: Dict[str, str] = dict(base) if base else {}
+    for task_id, tool_use_id in fallback.items():
+        merged.setdefault(task_id, tool_use_id)
+    return merged
+
+
 def get_background_task_id_to_tool_use_id(
     rows: List[Dict[str, Any]],
+    existing_task_id_to_tool_use_id: Optional[Dict[str, str]] = None,
 ) -> Dict[str, str]:
     """Map background task ids to the tool_use that launched them.
 
@@ -1024,31 +1071,54 @@ def get_background_task_id_to_tool_use_id(
     attributed through the notification itself. The launching tool_result
     names the same task id, which links the late result back to its tool span.
     """
-    task_ids = set()
+    existing = existing_task_id_to_tool_use_id or {}
+    task_ids: Set[str] = set()
     for row in rows:
         if not is_task_notification_row(row):
             continue
+        if get_tool_use_id_from_task_notification(row):
+            continue
         task_id = get_task_id_from_task_notification(row)
-        if task_id:
+        if task_id and task_id not in existing:
             task_ids.add(task_id)
     if not task_ids:
         return {}
 
     task_id_to_tool_use_id: Dict[str, str] = {}
+
+    # Pass 1: exact structured toolUseResult.backgroundTaskId on single-block
+    # tool_result rows (row-level toolUseResult cannot identify one block out
+    # of several in the same row).
     for row in rows:
-        for tool_result_block in get_tool_result_blocks(get_content_from_row(row)):
-            tool_use_id = tool_result_block.get("tool_use_id")
-            if not tool_use_id:
-                continue
-            # Include the structured toolUseResult: Claude Code puts the
-            # background task id there for Bash launches.
-            result_text = json.dumps(
-                [tool_result_block.get("content"), row.get("toolUseResult")],
-                ensure_ascii=False,
-            )
-            for task_id in task_ids:
-                if task_id in result_text:
-                    task_id_to_tool_use_id.setdefault(task_id, str(tool_use_id))
+        tool_result_blocks = get_tool_result_blocks(get_content_from_row(row))
+        if len(tool_result_blocks) != 1:
+            continue
+        block = tool_result_blocks[0]
+        if block.get("is_error") is True:
+            continue
+        tool_use_id = block.get("tool_use_id")
+        if not tool_use_id:
+            continue
+        bg_task_id = _extract_structured_background_task_id(row)
+        if bg_task_id and bg_task_id in task_ids:
+            task_id_to_tool_use_id.setdefault(bg_task_id, str(tool_use_id))
+
+    # Pass 2: fallback for MCP / multi-block / older launch rows using strict
+    # full-token launch-phrase matching on each block's own content only.
+    remaining_task_ids = task_ids - set(task_id_to_tool_use_id)
+    if remaining_task_ids:
+        for row in rows:
+            for block in get_tool_result_blocks(get_content_from_row(row)):
+                if block.get("is_error") is True:
+                    continue
+                tool_use_id = block.get("tool_use_id")
+                if not tool_use_id:
+                    continue
+                text = extract_text_from_content(block.get("content"))
+                for candidate_id in _extract_background_launch_task_ids_from_text(text):
+                    if candidate_id in remaining_task_ids:
+                        task_id_to_tool_use_id.setdefault(candidate_id, str(tool_use_id))
+
     return task_id_to_tool_use_id
 
 def _find_pending_agent_turn(
@@ -1074,6 +1144,8 @@ def resolve_deferred_agent_turns(
     rows: List[Dict[str, Any]],
     session_state: SessionState,
     task_id_to_tool_use_id: Optional[Dict[str, str]] = None,
+    *,
+    background_task_tool_use_ids: Optional[Set[str]] = None,
 ) -> Tuple[List[List[Dict[str, Any]]], List[Dict[str, Any]]]:
     """Move task-notification rows from the batch to their deferred turns.
 
@@ -1086,6 +1158,15 @@ def resolve_deferred_agent_turns(
     """
     remaining_rows: List[Dict[str, Any]] = []
     stashed_notifications: List[Dict[str, Any]] = []
+    replayed_for_batch: List[Dict[str, Any]] = []
+
+    batch_background_tool_use_ids: Set[str] = set()
+    if background_task_tool_use_ids:
+        for row in rows:
+            for block in get_tool_result_blocks(get_content_from_row(row)):
+                tool_use_id = block.get("tool_use_id")
+                if tool_use_id and str(tool_use_id) in background_task_tool_use_ids:
+                    batch_background_tool_use_ids.add(str(tool_use_id))
 
     def route_to_pending_turn(pending_turn: Dict[str, Any], row: Dict[str, Any], tool_use_id: str) -> None:
         pending_turn["rows"].append(row)
@@ -1095,17 +1176,21 @@ def resolve_deferred_agent_turns(
             pending_turn.setdefault("resolved_tool_use_ids", []).append(tool_use_id)
 
     # Retry stashed notifications from earlier runs first (they are older than
-    # anything in the batch); their task-id may resolve now. Entries matching
-    # no deferred turn stay stashed: their owning turn may still be open and
-    # only defer once a new user row closes it. Leftovers are cleared at
-    # session end and the stash is size-capped.
+    # anything in the batch); their task-id may resolve now. Entries whose
+    # launching background tool_result is in the current batch replay at the
+    # end of remaining_rows; entries matching no deferred turn yet stay stashed
+    # because their owning turn may still be open and only defer once a new
+    # user row closes it. Leftovers are cleared at session end and the stash
+    # is size-capped.
     for row in session_state.pending_task_notifications:
         tool_use_id = get_tool_use_id_for_task_notification(row, task_id_to_tool_use_id)
         pending_turn = _find_pending_agent_turn(session_state, tool_use_id) if tool_use_id else None
-        if pending_turn is None:
+        if pending_turn is not None:
+            route_to_pending_turn(pending_turn, row, tool_use_id)
+        elif tool_use_id and tool_use_id in batch_background_tool_use_ids:
+            replayed_for_batch.append(row)
+        else:
             stashed_notifications.append(row)
-            continue
-        route_to_pending_turn(pending_turn, row, tool_use_id)
 
     for row in rows:
         if not is_task_notification_row(row):
@@ -1120,6 +1205,9 @@ def resolve_deferred_agent_turns(
             remaining_rows.append(row)
             continue
         route_to_pending_turn(pending_turn, row, tool_use_id)
+
+    if replayed_for_batch:
+        remaining_rows.extend(replayed_for_batch)
 
     session_state.pending_task_notifications = stashed_notifications[-MAX_PENDING_TASK_NOTIFICATIONS:]
 
@@ -1649,11 +1737,30 @@ def get_new_turns_from_transcript(
         rows = held_rows + rows
         session_state.open_turn = {}
 
-    # Background tasks notify with a task-id only; the launching tool_result in
-    # the held or new rows links it to the tool span.
-    task_id_to_tool_use_id.update(get_background_task_id_to_tool_use_id(rows))
+    # Background tasks notify with a task-id only; scan deferred turns, current
+    # batch rows, and stashed notifications so late launches or SessionEnd
+    # replays resolve without overwriting subagent mappings.
+    deferred_rows = [
+        row
+        for pending_turn in session_state.pending_agent_turns
+        if isinstance(pending_turn, dict) and isinstance(pending_turn.get("rows"), list)
+        for row in pending_turn["rows"]
+    ]
+    background_task_id_to_tool_use_id = get_background_task_id_to_tool_use_id(
+        deferred_rows + rows + session_state.pending_task_notifications,
+        existing_task_id_to_tool_use_id=task_id_to_tool_use_id,
+    )
+    task_id_to_tool_use_id = merge_task_id_to_tool_use_id(
+        task_id_to_tool_use_id,
+        background_task_id_to_tool_use_id,
+    )
 
-    deferred_turn_row_lists, rows = resolve_deferred_agent_turns(rows, session_state, task_id_to_tool_use_id)
+    deferred_turn_row_lists, rows = resolve_deferred_agent_turns(
+        rows,
+        session_state,
+        task_id_to_tool_use_id,
+        background_task_tool_use_ids=set(background_task_id_to_tool_use_id.values()),
+    )
 
     if flush_deferred_agent_turns and session_state.pending_agent_turns:
         flushed_row_lists = pop_all_deferred_agent_turn_row_lists(session_state)
@@ -2247,8 +2354,15 @@ def build_session_history(
     rows = read_subagent_jsonl(transcript_path)
     if not rows:
         return None
+    effective_task_id_to_tool_use_id = merge_task_id_to_tool_use_id(
+        task_id_to_tool_use_id,
+        get_background_task_id_to_tool_use_id(
+            rows,
+            existing_task_id_to_tool_use_id=task_id_to_tool_use_id,
+        ),
+    )
     history = SessionHistory()
-    for turn in build_turns(rows, task_id_to_tool_use_id):
+    for turn in build_turns(rows, effective_task_id_to_tool_use_id):
         user_row_uuid = turn.user_msg.get("uuid")
         if isinstance(user_row_uuid, str) and user_row_uuid:
             history.start_index_by_user_row_uuid.setdefault(user_row_uuid, len(history.messages))
@@ -3431,8 +3545,13 @@ def emit_ready_observations_of_open_turn(
     held_rows = session_state.open_turn.get("rows") if isinstance(session_state.open_turn, dict) else None
     if not isinstance(held_rows, list) or not held_rows:
         return
-    task_id_to_tool_use_id = dict(task_id_to_tool_use_id)
-    task_id_to_tool_use_id.update(get_background_task_id_to_tool_use_id(held_rows))
+    task_id_to_tool_use_id = merge_task_id_to_tool_use_id(
+        task_id_to_tool_use_id,
+        get_background_task_id_to_tool_use_id(
+            held_rows,
+            existing_task_id_to_tool_use_id=task_id_to_tool_use_id,
+        ),
+    )
     _, trailing_turn, _ = assemble_turns(held_rows, task_id_to_tool_use_id)
     if trailing_turn is None:
         return
