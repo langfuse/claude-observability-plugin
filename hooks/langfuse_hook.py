@@ -1108,13 +1108,18 @@ def get_async_launch_flag_from_row(row: Dict[str, Any]) -> Optional[bool]:
     tool_use_result = row.get("toolUseResult")
     if not isinstance(tool_use_result, dict):
         return None
-    # Teammates are not deferred: they never send a task-notification, so
-    # holding their turn until one arrives strands the whole turn when
-    # SessionEnd is cancelled. Emit the turn at Stop and attach the teammate
-    # transcript on a later firing when it is on disk.
+    # Teammates are not deferred on open-turn Stop: they never send a
+    # task-notification, so holding their turn until one arrives strands the
+    # whole turn when SessionEnd is cancelled. Emit the turn at Stop and keep
+    # teammate subagent snapshots open until close / SessionEnd.
     if tool_use_result.get("status") == "async_launched":
         return True
     return tool_use_result.get("isAsync") is True
+
+def get_teammate_launch_flag_from_row(row: Dict[str, Any]) -> bool:
+    """True when the tool_result row reports a spawned teammate."""
+    tool_use_result = row.get("toolUseResult")
+    return isinstance(tool_use_result, dict) and tool_use_result.get("status") == "teammate_spawned"
 
 def get_workflow_launch_marker_from_row(row: Dict[str, Any]) -> Optional[Dict[str, Any]]:
     """Read the structured Workflow launch marker from a tool_result row.
@@ -1156,7 +1161,14 @@ def is_async_agent_launch_result(tool_result_entry: Any) -> bool:
         )
     )
 
-def get_pending_agent_tool_use_ids(turn: Turn) -> List[str]:
+def is_teammate_launch_result(tool_result_entry: Any) -> bool:
+    return isinstance(tool_result_entry, dict) and bool(tool_result_entry.get("is_teammate_launch"))
+
+def get_pending_agent_tool_use_ids(
+    turn: Turn,
+    *,
+    include_teammates: bool = False,
+) -> List[str]:
     tool_use_ids: List[str] = []
     for assistant_message in turn.assistant_msgs:
         for tool_use_block in get_tool_use_blocks(get_content_from_row(assistant_message)):
@@ -1169,10 +1181,13 @@ def get_pending_agent_tool_use_ids(turn: Turn) -> List[str]:
             tool_result_entry = turn.tool_results_by_id.get(tool_use_id)
             if isinstance(tool_result_entry, dict) and tool_result_entry.get("final_content") is not None:
                 continue
-            # Defer only explicit async launches: sync agents also write a
-            # subagent transcript but never notify, so deferring on transcript
-            # existence would strand their turns.
-            if is_async_agent_launch_result(tool_result_entry):
+            # Defer open turns only on explicit async launches: sync agents and
+            # teammates never send task notifications. Closed teammate turns
+            # still defer via include_teammates=True so a transcript created or
+            # completed later attaches cleanly at SessionEnd.
+            if is_async_agent_launch_result(tool_result_entry) or (
+                include_teammates and is_teammate_launch_result(tool_result_entry)
+            ):
                 tool_use_ids.append(tool_use_id)
     return tool_use_ids
 
@@ -1222,7 +1237,7 @@ def get_turns_to_emit(
 ) -> List[Turn]:
     turns_to_emit: List[Turn] = []
     for turn in turns:
-        pending_agent_tool_use_ids = get_pending_agent_tool_use_ids(turn)
+        pending_agent_tool_use_ids = get_pending_agent_tool_use_ids(turn, include_teammates=True)
         if pending_agent_tool_use_ids:
             if flush_deferred_agent_turns:
                 debug(f"Emitting async agent turn without task notification: {pending_agent_tool_use_ids}")
@@ -1270,6 +1285,7 @@ def add_tool_result_row(row: Dict[str, Any], state: TurnAssemblyState) -> bool:
     state.current_rows.append(row)
     row_timestamp = row.get("timestamp")
     is_async_launch = get_async_launch_flag_from_row(row)
+    is_teammate_launch = get_teammate_launch_flag_from_row(row)
     workflow_launch_marker = get_workflow_launch_marker_from_row(row)
     for tool_result_block in get_tool_result_blocks(get_content_from_row(row)):
         tool_use_id = tool_result_block.get("tool_use_id")
@@ -1282,6 +1298,8 @@ def add_tool_result_row(row: Dict[str, Any], state: TurnAssemblyState) -> bool:
                 tool_result_entry["is_error"] = tool_result_block["is_error"]
             if is_async_launch is not None:
                 tool_result_entry["is_async_launch"] = is_async_launch
+            if is_teammate_launch:
+                tool_result_entry["is_teammate_launch"] = True
             if workflow_launch_marker is not None:
                 # Links the launching tool_use to its workflow run so emission
                 # can attach the run's agent transcripts (which have no
@@ -2429,7 +2447,10 @@ def emit_single_tool_observation(
             # at all means the tool (sync agents included) is still executing,
             # so completeness must fail closed like the neighboring gates.
             subagent_still_running = tool_result_entry is None or (
-                is_async_agent_launch_result(tool_result_entry)
+                (
+                    is_async_agent_launch_result(tool_result_entry)
+                    or is_teammate_launch_result(tool_result_entry)
+                )
                 and (
                     not isinstance(tool_result_entry, dict)
                     or tool_result_entry.get("final_content") is None
