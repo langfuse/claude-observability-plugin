@@ -534,3 +534,135 @@ def test_stashed_background_notification_resolves_on_session_end_replay(hook_mod
     assert len(turns) == 1
     assert state.pending_task_notifications == []
     assert turns[0].tool_results_by_id["toolu_bg"]["final_content"] == "SessionEnd background result."
+
+
+def test_background_notification_routes_to_deferred_agent_turn(hook_module, tmp_path):
+    import json
+
+    transcript = tmp_path / "transcript.jsonl"
+    state = hook_module.SessionState()
+
+    def run(flush=False):
+        sub_map = hook_module.get_subagent_transcripts_by_tool_use_id(transcript)
+        turns, new_state = hook_module.get_new_turns_from_transcript(
+            transcript,
+            state,
+            sub_map,
+            flush_deferred_agent_turns=flush,
+        )
+        return hook_module.get_turns_to_emit(
+            turns,
+            new_state,
+            flush_deferred_agent_turns=flush,
+        ), new_state
+
+    # Batch 1: Turn 1 launches an async Agent + a background Bash command,
+    # then Turn 2 closes Turn 1 so Turn 1 defers into pending_agent_turns.
+    batch_1 = [
+        _user_row("user-1", "Run agent and background bash.", "2026-01-01T00:00:00.000Z"),
+        _assistant_row(
+            "assistant-1",
+            "msg-1",
+            [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_agent",
+                    "name": "Agent",
+                    "input": {"prompt": "Inspect logs", "run_in_background": True},
+                },
+                {
+                    "type": "tool_use",
+                    "id": "toolu_bg",
+                    "name": "Bash",
+                    "input": {"command": "sleep 150", "run_in_background": True},
+                },
+            ],
+            "2026-01-01T00:00:01.000Z",
+        ),
+        {
+            "type": "user",
+            "timestamp": "2026-01-01T00:00:02.000Z",
+            "uuid": "result-agent",
+            "message": {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_agent",
+                        "content": [{"type": "text", "text": "Async agent launched successfully."}],
+                    }
+                ],
+            },
+            "toolUseResult": {"status": "async_launched", "isAsync": True, "agentId": "agent-1"},
+        },
+        _background_tool_result_row("toolu_bg", "task-bg", "2026-01-01T00:00:02.500Z"),
+        _assistant_row(
+            "assistant-2",
+            "msg-2",
+            [{"type": "text", "text": "Both started."}],
+            "2026-01-01T00:00:03.000Z",
+        ),
+        _user_row("user-2", "Unrelated follow-up.", "2026-01-01T00:01:00.000Z"),
+        _assistant_row(
+            "assistant-3",
+            "msg-3",
+            [{"type": "text", "text": "Working on turn 2."}],
+            "2026-01-01T00:01:01.000Z",
+        ),
+    ]
+    transcript.write_text(
+        "\n".join(json.dumps(row) for row in batch_1) + "\n",
+        encoding="utf-8",
+    )
+    emitted, state = run()
+    assert emitted == []
+    assert len(state.pending_agent_turns) == 1
+    assert state.open_turn.get("user_row_uuid") == "user-2"
+
+    # Batch 2: background Bash finishes while Turn 2 is open and Turn 1 is still
+    # waiting on toolu_agent -> routed onto Turn 1, NOT attached to Turn 2.
+    batch_2 = [
+        _notification_attachment_row("task-bg", "Deferred bg result.", "2026-01-01T00:01:30.000Z"),
+    ]
+    with transcript.open("a", encoding="utf-8") as f:
+        for row in batch_2:
+            f.write(json.dumps(row) + "\n")
+
+    emitted, state = run()
+    assert emitted == []
+    assert len(state.pending_agent_turns) == 1
+    assert not any(
+        hook_module.is_task_notification_row(r)
+        for r in state.open_turn.get("rows", [])
+    )
+
+    # Batch 3: async Agent finishes -> Turn 1 emits with BOTH final_content results.
+    batch_3 = [
+        {
+            "type": "user",
+            "timestamp": "2026-01-01T00:02:00.000Z",
+            "uuid": "notif-agent",
+            "origin": {"kind": "task-notification"},
+            "message": {
+                "role": "user",
+                "content": (
+                    "<task-notification><tool-use-id>toolu_agent</tool-use-id>"
+                    "<result>Agent result.</result></task-notification>"
+                ),
+            },
+        }
+    ]
+    with transcript.open("a", encoding="utf-8") as f:
+        for row in batch_3:
+            f.write(json.dumps(row) + "\n")
+
+    emitted, state = run()
+    assert [t.user_msg["uuid"] for t in emitted] == ["user-1"]
+    assert emitted[0].tool_results_by_id["toolu_bg"]["final_content"] == "Deferred bg result."
+    assert emitted[0].tool_results_by_id["toolu_agent"]["final_content"] == "Agent result."
+    assert state.pending_agent_turns == []
+
+    # Flush open Turn 2 -> Turn 2 does NOT inherit Turn 1's background result.
+    flushed, state = run(flush=True)
+    assert [t.user_msg["uuid"] for t in flushed] == ["user-2"]
+    assert "toolu_bg" not in flushed[0].tool_results_by_id

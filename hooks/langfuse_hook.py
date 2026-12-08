@@ -1161,12 +1161,29 @@ def resolve_deferred_agent_turns(
     replayed_for_batch: List[Dict[str, Any]] = []
 
     batch_background_tool_use_ids: Set[str] = set()
+    deferred_turn_by_background_tool_use_id: Dict[str, Dict[str, Any]] = {}
     if background_task_tool_use_ids:
         for row in rows:
             for block in get_tool_result_blocks(get_content_from_row(row)):
                 tool_use_id = block.get("tool_use_id")
                 if tool_use_id and str(tool_use_id) in background_task_tool_use_ids:
                     batch_background_tool_use_ids.add(str(tool_use_id))
+        for pending_turn in session_state.pending_agent_turns:
+            if not isinstance(pending_turn, dict) or not isinstance(pending_turn.get("rows"), list):
+                continue
+            for pending_row in pending_turn["rows"]:
+                for block in get_tool_result_blocks(get_content_from_row(pending_row)):
+                    tool_use_id = block.get("tool_use_id")
+                    if tool_use_id and str(tool_use_id) in background_task_tool_use_ids:
+                        deferred_turn_by_background_tool_use_id.setdefault(str(tool_use_id), pending_turn)
+
+    def find_target_pending_turn(tool_use_id: Optional[str]) -> Optional[Dict[str, Any]]:
+        if not tool_use_id:
+            return None
+        return (
+            _find_pending_agent_turn(session_state, tool_use_id)
+            or deferred_turn_by_background_tool_use_id.get(tool_use_id)
+        )
 
     def route_to_pending_turn(pending_turn: Dict[str, Any], row: Dict[str, Any], tool_use_id: str) -> None:
         pending_turn["rows"].append(row)
@@ -1184,7 +1201,7 @@ def resolve_deferred_agent_turns(
     # is size-capped.
     for row in session_state.pending_task_notifications:
         tool_use_id = get_tool_use_id_for_task_notification(row, task_id_to_tool_use_id)
-        pending_turn = _find_pending_agent_turn(session_state, tool_use_id) if tool_use_id else None
+        pending_turn = find_target_pending_turn(tool_use_id)
         if pending_turn is not None:
             route_to_pending_turn(pending_turn, row, tool_use_id)
         elif tool_use_id and tool_use_id in batch_background_tool_use_ids:
@@ -1200,7 +1217,7 @@ def resolve_deferred_agent_turns(
         if tool_use_id is None:
             stashed_notifications.append(row)
             continue
-        pending_turn = _find_pending_agent_turn(session_state, tool_use_id)
+        pending_turn = find_target_pending_turn(tool_use_id)
         if pending_turn is None:
             remaining_rows.append(row)
             continue
