@@ -940,6 +940,7 @@ class TurnAssemblyState:
     tool_use_timestamps_by_id: Dict[str, Any] = field(default_factory=dict)
     injected_by_tool_id: Dict[str, str] = field(default_factory=dict)
     current_rows: List[Dict[str, Any]] = field(default_factory=list)
+    compact_boundary_timestamp: Optional[str] = None
 
 
 def _extract_xml_tag_value(text: str, tag: str) -> Optional[str]:
@@ -1252,6 +1253,57 @@ def add_injected_context_row(row: Dict[str, Any], state: TurnAssemblyState) -> b
             state.current_rows.append(row)
     return True
 
+def is_compact_boundary_row(row: Dict[str, Any]) -> bool:
+    return row.get("type") == "system" and row.get("subtype") == "compact_boundary"
+
+def latest_step_calls_tools(state: TurnAssemblyState) -> bool:
+    # One assistant message can span several rows; any of them may hold the tool_use.
+    latest_rows = state.assistant_rows_by_message_id.get(state.assistant_message_ids[-1], [])
+    return any(get_tool_use_blocks(get_content_from_row(row)) for row in latest_rows)
+
+def is_turn_mid_flight(state: TurnAssemblyState) -> bool:
+    """True while the open turn still waits for Claude: no reply yet, an async
+    agent still running, or its latest step is a tool call, a tool result or
+    a task notification."""
+    if state.current_turn_user_row is None:
+        return False
+    if not state.assistant_message_ids:
+        return True
+    if turn_has_unresolved_async_activity(build_turn_from_state(state)):
+        return True
+    for row in reversed(state.current_rows):
+        if row.get("isMeta") or row.get("isCompactSummary") or is_compact_boundary_row(row):
+            continue
+        if get_user_or_assistant_role_from_row(row) == "assistant":
+            return latest_step_calls_tools(state)
+        return is_tool_result(row) or is_task_notification_row(row)
+    return False
+
+def add_compact_summary_row(row: Dict[str, Any], state: TurnAssemblyState) -> bool:
+    """Keep a compaction summary in the turn it interrupted.
+
+    The summary is context, not a prompt, and a precomputed one carries the
+    time it was built in the background, possibly hours before the
+    compaction. When no turn is mid-flight, the row falls through and opens
+    a turn for the work that resumes after it.
+    """
+    if not row.get("isCompactSummary") or not is_turn_mid_flight(state):
+        return False
+    state.current_rows.append(row)
+    return True
+
+def clamp_compact_summary_start(row: Dict[str, Any], state: TurnAssemblyState) -> Dict[str, Any]:
+    """A summary that opens a turn starts no earlier than its compact boundary."""
+    if not row.get("isCompactSummary"):
+        return row
+    summary_time = parse_timestamp(row)
+    boundary_time = parse_timestamp(state.compact_boundary_timestamp)
+    if summary_time is None or boundary_time is None:
+        return row
+    if summary_time.tzinfo is None or boundary_time.tzinfo is None or summary_time >= boundary_time:
+        return row
+    return {**row, "timestamp": state.compact_boundary_timestamp}
+
 def add_interrupted_turn_row(row: Dict[str, Any], state: TurnAssemblyState) -> bool:
     """Keep the interrupt marker in the turn it ended."""
     if state.current_turn_user_row is None or not is_interrupted_turn_row(row):
@@ -1431,7 +1483,17 @@ def assemble_turns(
     state = TurnAssemblyState()
 
     for row in rows:
+        if is_compact_boundary_row(row):
+            state.compact_boundary_timestamp = row.get("timestamp")
+            # Held with an open turn, so a summary in the next run still finds it.
+            if state.current_turn_user_row is not None:
+                state.current_rows.append(row)
+            continue
+
         if add_injected_context_row(row, state):
+            continue
+
+        if add_compact_summary_row(row, state):
             continue
 
         if add_tool_result_row(row, state):
@@ -1450,7 +1512,7 @@ def assemble_turns(
             if turn is not None:
                 turns.append(turn)
 
-            start_new_turn(row, state)
+            start_new_turn(clamp_compact_summary_start(row, state), state)
             continue
 
         if role == "assistant":
