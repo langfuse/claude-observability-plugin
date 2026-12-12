@@ -58,6 +58,41 @@ secret key is held in your OS keychain, not in a file.
 `/plugin configure` also lists the optional settings, such as the user ID,
 debug logging, and image capture, with their defaults.
 
+### Config file
+
+The hook also reads `~/.claude/langfuse.json` (or `$CLAUDE_CONFIG_DIR/langfuse.json`).
+Use it when a secret manager such as sops-nix or agenix already writes your keys
+to files. The file then names those files and holds no secrets itself:
+
+```json
+{
+  "publicKeyFile": "~/.config/sops-nix/secrets/langfuse-public-key",
+  "secretKeyFile": "~/.config/sops-nix/secrets/langfuse-secret-key",
+  "baseUrl": "https://langfuse.example.com",
+  "userId": "your-user-id",
+  "traceName": "{repo} · {branch} · claude-code",
+  "captureImages": false
+}
+```
+
+| Field                            | Same as                          |
+| -------------------------------- | -------------------------------- |
+| `publicKey` or `publicKeyFile`   | `LANGFUSE_PUBLIC_KEY`            |
+| `secretKey` or `secretKeyFile`   | `LANGFUSE_SECRET_KEY`            |
+| `baseUrl`                        | `LANGFUSE_BASE_URL`              |
+| `userId`                         | `LANGFUSE_USER_ID`               |
+| `traceName`                      | `CC_LANGFUSE_TRACE_NAME`         |
+| `captureImages`                  | `CC_LANGFUSE_CAPTURE_IMAGES`     |
+
+Key files are read on every hook run and trimmed of the trailing newline. `~`
+expands to your home directory, and relative paths resolve against the config
+file's directory. An inline key wins over its `*File` field. A missing or empty
+key file is reported in `~/.claude/state/langfuse_hook.log` without its
+contents.
+
+Plain environment variables win over the config file, and the config file wins
+over the values set with `/plugin configure`.
+
 ## Updating
 
 Automatic updates are off for marketplaces outside Anthropic's, so you run the

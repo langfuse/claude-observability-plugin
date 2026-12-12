@@ -8,6 +8,7 @@ import json
 import logging
 import os
 import sys
+import tempfile
 import types
 from pathlib import Path
 from typing import Any, Iterator
@@ -24,6 +25,11 @@ os.environ.pop("CC_LANGFUSE_STATE_DIR", None)
 os.environ.pop("CLAUDE_PLUGIN_OPTION_CC_LANGFUSE_STATE_DIR", None)
 os.environ.pop("CC_LANGFUSE_CAPTURE_IMAGES", None)
 os.environ.pop("CLAUDE_PLUGIN_OPTION_CC_LANGFUSE_CAPTURE_IMAGES", None)
+os.environ.pop("CC_LANGFUSE_TRACE_NAME", None)
+os.environ.pop("CLAUDE_PLUGIN_OPTION_CC_LANGFUSE_TRACE_NAME", None)
+# Point the hook at an empty config dir so the developer's real
+# ~/.claude/langfuse.json never leaks into the import-time config.
+os.environ["CLAUDE_CONFIG_DIR"] = tempfile.mkdtemp(prefix="cc-lf-config-")
 
 # Mirrors OTel's active-span context: the stubbed use_span pushes the parent
 # span here so FakeOtelSpan can record which span it was started under,

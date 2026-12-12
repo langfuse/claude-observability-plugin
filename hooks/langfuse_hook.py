@@ -16,6 +16,8 @@ import json
 import logging
 import os
 import random
+import re
+import subprocess
 import sys
 import threading
 import time
@@ -28,19 +30,89 @@ from typing import Any, Dict, List, Optional, Tuple
 
 
 # ----------------- Configuration -----------------
+# langfuse.json fields and the option names they stand for.
+CONFIG_FILE_FIELDS = {
+    "publicKey": "LANGFUSE_PUBLIC_KEY",
+    "secretKey": "LANGFUSE_SECRET_KEY",
+    "baseUrl": "LANGFUSE_BASE_URL",
+    "userId": "LANGFUSE_USER_ID",
+    "traceName": "CC_LANGFUSE_TRACE_NAME",
+    "captureImages": "CC_LANGFUSE_CAPTURE_IMAGES",
+}
+CONFIG_FILE_KEY_FILE_FIELDS = {
+    "publicKeyFile": "LANGFUSE_PUBLIC_KEY",
+    "secretKeyFile": "LANGFUSE_SECRET_KEY",
+}
+
+def config_file_path() -> Path:
+    config_dir = os.environ.get("CLAUDE_CONFIG_DIR")
+    base = Path(config_dir).expanduser() if config_dir else Path.home() / ".claude"
+    return base / "langfuse.json"
+
+def load_config_file(path: Path) -> Tuple[Dict[str, str], List[str]]:
+    """Read langfuse.json into {option name: value}, plus warnings to log.
+
+    `publicKeyFile`/`secretKeyFile` name files holding the keys, so secrets can
+    stay in a secret manager's files instead of env vars or this file. `~`
+    expands; relative paths resolve against the config file's directory. An
+    inline key wins over its *File field. Key contents are never logged.
+    """
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return {}, []
+    except (OSError, ValueError) as e:
+        return {}, [f"Ignoring unreadable {path}: {e}"]
+    if not isinstance(raw, dict):
+        return {}, [f"Ignoring {path}: expected a JSON object"]
+
+    values: Dict[str, str] = {}
+    for field_name, option in CONFIG_FILE_FIELDS.items():
+        value = raw.get(field_name)
+        if isinstance(value, bool):
+            values[option] = "true" if value else "false"
+        elif isinstance(value, str) and value.strip():
+            values[option] = value.strip()
+
+    warnings: List[str] = []
+    for field_name, option in CONFIG_FILE_KEY_FILE_FIELDS.items():
+        value = raw.get(field_name)
+        if option in values or not isinstance(value, str) or not value.strip():
+            continue
+        try:
+            key_path = path.parent / Path(value.strip()).expanduser()
+            key = key_path.read_text(encoding="utf-8").strip()
+        except (OSError, RuntimeError) as e:
+            warnings.append(f"{field_name} unreadable: {value.strip()} ({type(e).__name__})")
+            continue
+        if key:
+            values[option] = key
+        else:
+            warnings.append(f"{field_name} unreadable: {key_path} is empty")
+    return values, warnings
+
+_FILE_OPTIONS, _CONFIG_FILE_WARNINGS = load_config_file(config_file_path())
+
 def _opt(name: str) -> str:
-    """Read a config value: plain env var first, plugin userConfig (CLAUDE_PLUGIN_OPTION_<NAME>) as fallback.
+    """Read a config value: plain env var, then langfuse.json, then plugin
+    userConfig (CLAUDE_PLUGIN_OPTION_<NAME>).
 
     Claude Code stores plugin userConfig at machine scope only, while `env` blocks
     are per-repo — so the repo-level env var must win, wizard as fallback.
     """
-    return os.environ.get(name) or os.environ.get(f"CLAUDE_PLUGIN_OPTION_{name}") or ""
+    return (
+        os.environ.get(name)
+        or _FILE_OPTIONS.get(name)
+        or os.environ.get(f"CLAUDE_PLUGIN_OPTION_{name}")
+        or ""
+    )
 
 DEBUG = _opt("CC_LANGFUSE_DEBUG").lower() == "true"
 SKILL_TAGS = (_opt("CC_LANGFUSE_SKILL_TAGS") or "true").lower() == "true"
 CAPTURE_SKILL_CONTENT = _opt("CC_LANGFUSE_CAPTURE_SKILL_CONTENT").lower() == "true"
 CAPTURE_IMAGES = (_opt("CC_LANGFUSE_CAPTURE_IMAGES") or "true").lower() == "true"
 OPERATOR_TAGS_VAR = "CC_LANGFUSE_TRACE_TAGS"
+TRACE_NAME_VAR = "CC_LANGFUSE_TRACE_NAME"
 try:
     MAX_CHARS = int(_opt("CC_LANGFUSE_MAX_CHARS") or "20000")
 except ValueError:
@@ -99,6 +171,7 @@ def parse_operator_tags(raw: str) -> Tuple[List[str], str]:
     return tags, warning
 
 OPERATOR_TAGS, _OPERATOR_TAGS_WARNING = parse_operator_tags(_opt(OPERATOR_TAGS_VAR))
+TRACE_NAME_TEMPLATE = _opt(TRACE_NAME_VAR).strip()
 
 
 # ----------------- Paths -----------------
@@ -220,15 +293,16 @@ def get_parent_trace_context_from_env() -> Tuple[Optional[str], Optional[str]]:
     return parent_trace_id, parent_span_id
 
 def _core_opt(name: str) -> Tuple[str, str]:
-    """Resolve NAME/CC_NAME source-first — any env spelling beats any wizard
-    spelling — returning (value, source) for mixed-source detection."""
-    for source, key in (
-        ("env", name),
-        ("env", f"CC_{name}"),
-        ("wizard", f"CLAUDE_PLUGIN_OPTION_{name}"),
-        ("wizard", f"CLAUDE_PLUGIN_OPTION_CC_{name}"),
+    """Resolve NAME/CC_NAME source-first — any env spelling beats langfuse.json,
+    which beats any wizard spelling — returning (value, source) for mixed-source
+    detection."""
+    for source, value in (
+        ("env", os.environ.get(name)),
+        ("env", os.environ.get(f"CC_{name}")),
+        ("file", _FILE_OPTIONS.get(name)),
+        ("wizard", os.environ.get(f"CLAUDE_PLUGIN_OPTION_{name}")),
+        ("wizard", os.environ.get(f"CLAUDE_PLUGIN_OPTION_CC_{name}")),
     ):
-        value = os.environ.get(key)
         if value:
             return value, source
     return "", ""
@@ -290,7 +364,8 @@ def log_missing_langfuse_config() -> None:
     missing = ", ".join(_missing_langfuse_keys()) or "unknown keys"
     msg = (
         f"Langfuse config incomplete: missing {missing} "
-        "(checked CLAUDE_PLUGIN_OPTION_* and plain env vars); tracing disabled for this turn."
+        f"(checked plain env vars, {config_file_path()} and CLAUDE_PLUGIN_OPTION_*); "
+        "tracing disabled for this turn."
     )
     identity = _plugin_load_identity()
     if identity and identity != "langfuse-observability":
@@ -2035,6 +2110,55 @@ def collect_subagent_skill_tags(
 
 # Constant on purpose: a shared trace name keeps Langfuse name-based grouping usable.
 TRACE_NAME = "Claude Code Turn"
+TRACE_NAME_PLACEHOLDER = re.compile(r"\{(\w+)\}")
+
+def git_location(cwd: str) -> Dict[str, str]:
+    """Return the main repository name and, for a linked worktree, its folder
+    name. Best effort: outside a repository, or without git, returns {}."""
+    try:
+        out = subprocess.run(
+            ["git", "-C", cwd, "rev-parse", "--path-format=absolute",
+             "--git-dir", "--git-common-dir", "--show-toplevel"],
+            capture_output=True, text=True, timeout=2, check=True,
+        ).stdout.splitlines()
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if len(out) != 3:
+        return {}
+    git_dir, common_dir, toplevel = (Path(line) for line in out)
+    if git_dir == common_dir:
+        # Main checkout or submodule: the checkout itself names the repository.
+        return {"repo": toplevel.name, "worktree": ""}
+    # Linked worktree: name the repository that owns the shared git dir.
+    if common_dir.name == ".git":
+        repo = common_dir.parent.name
+    else:
+        repo = common_dir.name.removesuffix(".git")
+    return {"repo": repo, "worktree": toplevel.name}
+
+def get_trace_name(turn: Turn) -> str:
+    """Render CC_LANGFUSE_TRACE_NAME for the turn, or the default name.
+
+    Placeholders: {project} (cwd folder), {repo} (main repository folder, the
+    same for every worktree), {branch}, {worktree} (linked worktree folder,
+    empty in the main checkout). Unknown placeholders render empty. Only bare
+    {name} placeholders are replaced, so no template can make rendering fail.
+    """
+    if not TRACE_NAME_TEMPLATE:
+        return TRACE_NAME
+    cwd = turn.user_msg.get("cwd")
+    cwd = cwd if isinstance(cwd, str) else ""
+    branch = turn.user_msg.get("gitBranch")
+    fields: Dict[str, str] = {
+        "project": Path(cwd).name if cwd else "",
+        "branch": branch if isinstance(branch, str) else "",
+        "worktree": "",
+    }
+    fields["repo"] = fields["project"]
+    if cwd:
+        fields.update(git_location(cwd))
+    name = TRACE_NAME_PLACEHOLDER.sub(lambda m: fields.get(m.group(1), ""), TRACE_NAME_TEMPLATE)
+    return name.strip() or TRACE_NAME
 
 def get_trace_tags(
     turn: Turn,
@@ -3224,7 +3348,7 @@ def emit_turn(langfuse: Langfuse, session_id: str, turn_num: int,
         attribute_propagation = propagate_attributes(
             session_id=session_id,
             user_id=user_id,
-            trace_name=TRACE_NAME,
+            trace_name=get_trace_name(turn),
             tags=get_trace_tags(turn, subagent_transcripts_by_tool_use_id),
         )
     else:
@@ -3524,6 +3648,8 @@ def main() -> int:
         info(_STATE_DIR_WARNING)
     if _OPERATOR_TAGS_WARNING:
         info(_OPERATOR_TAGS_WARNING)
+    for warning in _CONFIG_FILE_WARNINGS:
+        info(warning)
 
     config = get_langfuse_config()
     if config is None:
