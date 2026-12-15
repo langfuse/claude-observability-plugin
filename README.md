@@ -86,11 +86,10 @@ On Windows, `uv` can take over a second to start, and by default Claude Code
 cancels `SessionEnd` hooks after 1.5 seconds, so the last turn may not be
 exported. A plugin's own timeout does not raise that limit. To raise it for
 every `SessionEnd` hook, start Claude Code with
-`CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS=10000` set. This replaces any limit
-you already have, including a higher one (see the
-[hooks reference](https://code.claude.com/docs/en/hooks)). The hook sets
-`timeout` to 60 seconds, so its own limit does not cap a budget of up to 60
-seconds.
+`CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS=10000` set. This overrides the limit
+(see the [hooks reference](https://code.claude.com/docs/en/hooks)). The hook
+sets `timeout` to 60 seconds, so its own limit does not cap a limit of up to
+60 seconds. Closing Claude Code can then wait up to that limit.
 
 ## Contributing
 
