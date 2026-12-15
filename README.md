@@ -88,8 +88,8 @@ exported. A plugin's own timeout does not raise that limit. To raise it for
 every `SessionEnd` hook, start Claude Code with
 `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS=10000` set (see the
 [hooks reference](https://code.claude.com/docs/en/hooks)). The hook sets
-`timeout` to 60 seconds, the most Claude Code allows, so it never cuts short a
-limit you set.
+`timeout` to 60 seconds so its own limit stays out of the way of the budget
+you set.
 
 ## Contributing
 
