@@ -83,12 +83,11 @@ directory you work in, and put uv on the `PATH` of the app that starts Claude
 Code.
 
 On Windows, `uv` can take over a second to start, and Claude Code cancels
-`SessionEnd` hooks after 1.5 seconds. The log then shows `Hook cancelled` on
-exit and the last turn is not exported. A timeout set by a plugin does not raise
-that limit, so raise it yourself by starting Claude Code with
-`CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS=10000` set (see the
-[hooks reference](https://code.claude.com/docs/en/hooks)). The hook's own
-`timeout` of 10 seconds lets it use the longer limit.
+`SessionEnd` hooks after 1.5 seconds, so the last turn may not be exported.
+A plugin's own timeout does not raise that limit. To raise it, start Claude
+Code with `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS=10000` set (see the
+[hooks reference](https://code.claude.com/docs/en/hooks)). The hook sets
+`timeout` to 10 seconds so that it can use the longer limit.
 
 ## Contributing
 
