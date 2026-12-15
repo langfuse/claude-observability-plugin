@@ -82,12 +82,14 @@ disabled, or no usable runtime was found. Run `claude plugin list` from the
 directory you work in, and put uv on the `PATH` of the app that starts Claude
 Code.
 
-On Windows, `uv` can take over a second to start, and Claude Code cancels
-`SessionEnd` hooks after 1.5 seconds, so the last turn may not be exported.
-A plugin's own timeout does not raise that limit. To raise it, start Claude
-Code with `CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS=10000` set (see the
+On Windows, `uv` can take over a second to start, and by default Claude Code
+cancels `SessionEnd` hooks after 1.5 seconds, so the last turn may not be
+exported. A plugin's own timeout does not raise that limit. To raise it for
+every `SessionEnd` hook, start Claude Code with
+`CLAUDE_CODE_SESSIONEND_HOOKS_TIMEOUT_MS=10000` set (see the
 [hooks reference](https://code.claude.com/docs/en/hooks)). The hook sets
-`timeout` to 10 seconds so that it can use the longer limit.
+`timeout` to 60 seconds, the most Claude Code allows, so it never cuts short a
+limit you set.
 
 ## Contributing
 
