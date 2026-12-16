@@ -795,7 +795,8 @@ def truncate_text(s: str, max_chars: int = MAX_CHARS) -> Tuple[str, Dict[str, An
     if orig_len <= max_chars:
         return s, {"truncated": False, "orig_len": orig_len}
     head = s[:max_chars]
-    return head, {"truncated": True, "orig_len": orig_len, "kept_len": len(head), "sha256": hashlib.sha256(s.encode("utf-8")).hexdigest()}
+    # surrogatepass: transcripts can hold a lone UTF-16 surrogate, which strict utf-8 rejects.
+    return head, {"truncated": True, "orig_len": orig_len, "kept_len": len(head), "sha256": hashlib.sha256(s.encode("utf-8", "surrogatepass")).hexdigest()}
 
 def build_status_message(value: Any, fallback: str) -> str:
     """Render content as an observation status message."""
